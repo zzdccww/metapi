@@ -241,3 +241,38 @@ Replaced node:vm execution of upstream challenge script with upstream v1.3.1 dat
 - Rebuild and redeploy the image before trusting the fix: docker/Dockerfile rebuilds dist from source, so running deployments stay vulnerable until then.
 - Separate task for the unbounded quadratic regex cost in newApiShield.ts; upstream v1.3.1 has the same weakness, so fixing it means diverging deliberately.
 - No push performed; branch is ahead of origin/metapi-evolution by three commits and needs authorization.
+
+
+## Session 9: Implement Sub2API automatic check-in support
+<!-- trellis-session: v=3 fp=02d4da6b6e328c3e -->
+
+**Date**: 2026-12-30
+**Task**: Implement Sub2API automatic check-in support
+**Branch**: `metapi-evolution`
+
+### Summary
+
+Added Sub2API automatic check-in support based on 10-site read-only probing: 4 native endpoints plus menu-driven same-origin plugin discovery, proactive and reactive 401 managed JWT singleflight refresh in checkinService, shared check-in message classification single source of truth, user docs, backend spec, and research note. Verified via 14 focused test suites (134 tests), drift-check tests (4 tests), typecheck, build:server, docs:build, and repo:drift-check (0 violations).
+Topics: [.trellis/spec/backend/sub2api-checkin.md](../../spec/backend/sub2api-checkin.md), [.trellis/research/sub2api-checkin-probing.md](../../research/sub2api-checkin-probing.md)
+
+### Main Changes
+
+- src/server/services/platforms/sub2api.ts: added ordered native check-in probing (/api/v1/user/checkin, /api/v1/check-in, /api/v1/user/daily-checkin/claim, /api/v1/checkin), same-origin non-admin custom_menu_items plugin discovery (/checkin -> /api/checkin, /perks -> /perks/api/checkin, /claim -> /claim/api/daily), short-circuit error handling, dual-format JSON parsing, and digit-safe capped zero-reward messaging.
+- src/server/services/checkinService.ts: wired proactive (isManagedSub2ApiTokenDue) and reactive 401 Sub2API managed JWT refresh via refreshSub2ApiManagedSessionSingleflight, and added unauthorized to shouldAttemptAutoRelogin.
+- src/server/services/checkinMessageClassification.ts: extracted single source of truth for already-checked-in, unsupported/disabled, and Turnstile manual-verification message checks shared by Sub2ApiAdapter, checkinService.ts, and failureReasonService.ts.
+- docs/faq.md, docs/upstream-integration.md, .trellis/spec/backend/sub2api-checkin.md, .trellis/research/sub2api-checkin-probing.md, .trellis/spec/backend/index.md, .trellis/index.md: updated user docs and recorded durable Trellis spec, research, and catalog entries.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `097dd34` | feat: support Sub2API automatic check-in with session refresh |
+
+### Testing
+
+- npx vitest run src/server/services/platforms/sub2api.test.ts (36/36 passed) and 13 check-in/platform/health suites (98/98 passed); scripts/dev/repo-drift-check.test.ts (4/4 passed).
+- npm run repo:drift-check (Violations: 0), npm run typecheck (web/web:test/server/desktop), npm run build:server, and npm run docs:build all exited 0.
+
+### Next Steps
+
+- Verify branch Docker image build (ghcr.io/zzdccww/metapi:metapi-evolution), redeploy, and smoke-test live check-in across native, plugin, refresh_token, Turnstile, and unsupported Sub2API sites.
