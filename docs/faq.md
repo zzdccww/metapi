@@ -69,7 +69,7 @@
 
 1. 在「凭证模式」里选择 Session 模式，分别粘贴 F12 界面中的 `auth_token`、`refresh_token`、`token_expires_at` 字段进行验证，无需配置用户 ID
 2. 不要使用账号密码登录，Metapi 不支持代替 Sub2API 做登录
-3. Sub2API 通常为订阅制使用，不支持签到；如果你只关心代理调用，也可以直接改用 API Key 模式
+3. Sub2API 原版不包含签到接口，但社区常见二开版本支持原生签到端点（`/api/v1/user/checkin`、`/api/v1/check-in`、`/api/v1/user/daily-checkin/claim`、`/api/v1/checkin`）或同域自定义菜单签到插件（`/checkin/`、`/perks/`、`/claim/`）。Metapi 会按需自动探测并在配置了 `refresh_token` 时自动续期执行签到；未开启签到或开启了 Turnstile 人机校验的站点会自动优雅跳过（`skipped`）。如果你只关心代理调用，也可以直接改用 API Key 模式
 4. 若 `GET /v1/models` 为空，先确认该账号下已有可用用户 API Key，Metapi 会再尝试用它发现模型
 
 详细操作说明见 [上游接入](/upstream-integration)。

@@ -1,4 +1,9 @@
 import { isCloudflareChallenge, isTokenExpiredError } from './alertRules.js';
+import {
+  isAlreadyCheckedInMessage,
+  isManualVerificationRequiredMessage,
+  isUnsupportedCheckinMessage,
+} from './checkinMessageClassification.js';
 
 type FailureReasonCategory =
   | 'verification'
@@ -50,15 +55,7 @@ export function classifyFailureReason(
     };
   }
 
-  if (includesAny(text, [
-    'checkin endpoint not found',
-    '签到端点不存在',
-    '站点不支持签到',
-    'not support checkin',
-    'check-in is not supported',
-    'checkin is not supported',
-    'does not support checkin',
-  ])) {
+  if (isUnsupportedCheckinMessage(rawMessage)) {
     return {
       code: 'checkin_not_supported',
       category: 'site',
@@ -68,7 +65,7 @@ export function classifyFailureReason(
     };
   }
 
-  if (includesAny(text, ['turnstile token 为空', 'turnstile']) && includesAny(text, ['校验', 'token', '验证', 'manual'])) {
+  if (isManualVerificationRequiredMessage(rawMessage)) {
     return {
       code: 'manual_turnstile_required',
       category: 'verification',
@@ -108,7 +105,7 @@ export function classifyFailureReason(
     };
   }
 
-  if (includesAny(text, ['already checked in', 'already signed', '今天已经签到', '今日已签到', '已经签到'])) {
+  if (isAlreadyCheckedInMessage(rawMessage)) {
     return {
       code: 'already_checked_in',
       category: 'state',

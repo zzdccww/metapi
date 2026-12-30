@@ -10,17 +10,46 @@ import {
   type SiteAnnouncement,
   UserInfo,
 } from './base.js';
+import { withSiteProxyRequestInit } from '../siteProxy.js';
 import { stripTrailingSlashes } from '../urlNormalization.js';
+import {
+  isAlreadyCheckedInMessage,
+  isManualVerificationRequiredMessage,
+  isUnsupportedCheckinMessage,
+} from '../checkinMessageClassification.js';
+
+const SUB2API_NATIVE_CHECKIN_ENDPOINTS = [
+  '/api/v1/user/checkin',
+  '/api/v1/check-in',
+  '/api/v1/user/daily-checkin/claim',
+  '/api/v1/checkin',
+] as const;
+
+const SUB2API_MENU_PLUGIN_CHECKIN_ENDPOINTS: Readonly<Record<string, string>> = {
+  '/checkin': '/api/checkin',
+  '/perks': '/perks/api/checkin',
+  '/claim': '/claim/api/daily',
+};
+
+const SUB2API_CHECKIN_TIMEOUT_MS = 15_000;
+const SUB2API_PUBLIC_SETTINGS_TIMEOUT_MS = 10_000;
+const SUB2API_CHECKIN_UNSUPPORTED_MESSAGE = 'Check-in is not supported by Sub2API';
 
 function normalizeBaseUrl(baseUrl: string): string {
   return stripTrailingSlashes(baseUrl || '');
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**
  * Sub2API adapter.
  *
  * Sub2API uses JWT-based auth with endpoints under /api/v1/*.
- * It does NOT support: login or check-in.
+ * It does NOT support password login.
+ * Check-in supports common Sub2API native endpoints and same-origin custom-menu
+ * check-in plugins, gracefully reporting unsupported when unavailable.
  * Balance is derived from a USD amount returned by /api/v1/auth/me.
  */
 export class Sub2ApiAdapter extends BasePlatformAdapter {
@@ -704,12 +733,438 @@ export class Sub2ApiAdapter extends BasePlatformAdapter {
     }
   }
 
-  // --- Check-in: Not supported ---
+  private parseJsonObjectSafe(rawText: string): Record<string, unknown> | null {
+    const trimmed = (rawText || '').trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return isPlainRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private looksLikeHtmlResponse(contentType: string, rawText: string): boolean {
+    if (contentType.toLowerCase().includes('text/html')) return true;
+    const trimmed = rawText.trimStart().toLowerCase();
+    return trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+  }
+
+  private formatHttpStatusError(status: number, rawText: string, fallback: string): string {
+    const normalized = rawText.replace(/\s+/g, ' ').trim();
+    const snippet = normalized
+      ? (normalized.length > 200 ? `${normalized.slice(0, 197)}...` : normalized)
+      : fallback;
+    return `HTTP ${status}: ${snippet}`;
+  }
+
+  private extractCheckinMessageFromRecord(payload: Record<string, unknown>): string {
+    const nestedError = isPlainRecord(payload.error) ? payload.error : null;
+    const nestedData = isPlainRecord(payload.data) ? payload.data : null;
+    const candidates = [
+      payload.message,
+      typeof payload.error === 'string' ? payload.error : undefined,
+      nestedError?.message,
+      payload.msg,
+      payload.detail,
+      nestedData?.message,
+      payload.reason,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string') continue;
+      const trimmed = candidate.trim();
+      if (trimmed) return trimmed;
+    }
+    return '';
+  }
+
+  private parseCheckinRewardValue(raw: unknown): string | undefined {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return String(this.roundCurrency(raw));
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      const cleaned = trimmed.replace(/^[$¥+\s]+/, '').replace(/,/g, '');
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return String(this.roundCurrency(parsed));
+      }
+    }
+    return undefined;
+  }
+
+  private extractCheckinReward(
+    data: Record<string, unknown>,
+    payload: Record<string, unknown>,
+  ): string | undefined {
+    const nestedStatus = isPlainRecord(data.status) ? data.status : null;
+    const sources = nestedStatus ? [data, payload, nestedStatus] : [data, payload];
+    const keys = [
+      'reward_amount',
+      'rewardAmount',
+      'reward_usd',
+      'rewardUsd',
+      'reward',
+      'reward_today',
+      'rewardToday',
+      'today_reward',
+      'todayReward',
+      'amount_usd',
+      'amountUsd',
+      'amount',
+      'bonus_amount',
+      'bonusAmount',
+      'bonus',
+      'award',
+    ];
+    for (const source of sources) {
+      for (const key of keys) {
+        const parsed = this.parseCheckinRewardValue(source[key]);
+        if (parsed) return parsed;
+      }
+    }
+    return undefined;
+  }
+
+  private async requestCheckinEndpoint(
+    url: string,
+    accessToken: string,
+  ): Promise<{
+    status: number;
+    contentType: string;
+    rawText: string;
+    payload: Record<string, unknown> | null;
+  }> {
+    const { fetch } = await import('undici');
+    const requestOptions = await withSiteProxyRequestInit(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...this.buildAuthHeader(accessToken),
+      },
+      body: '{}',
+      signal: AbortSignal.timeout(SUB2API_CHECKIN_TIMEOUT_MS),
+    });
+    const res = await fetch(url, requestOptions);
+    const contentType = res.headers.get('content-type') || '';
+    const rawText = await res.text().catch(() => '');
+    return {
+      status: res.status,
+      contentType,
+      rawText,
+      payload: this.parseJsonObjectSafe(rawText),
+    };
+  }
+
+  private evaluateCheckinResponse(
+    endpoint: string,
+    res: {
+      status: number;
+      contentType: string;
+      rawText: string;
+      payload: Record<string, unknown> | null;
+    },
+  ): { action: 'continue' } | { action: 'return'; result: CheckinResult } {
+    const { status, contentType, rawText, payload } = res;
+
+    if (status === 404 || status === 405) {
+      return { action: 'continue' };
+    }
+
+    if (!payload) {
+      if (status === 401) {
+        return {
+          action: 'return',
+          result: { success: false, message: this.formatHttpStatusError(401, rawText, 'unauthorized') },
+        };
+      }
+      if (status === 409) {
+        return {
+          action: 'return',
+          result: { success: false, message: '本轮已签到' },
+        };
+      }
+      if (status === 403) {
+        return {
+          action: 'return',
+          result: { success: false, message: this.formatHttpStatusError(403, rawText, 'forbidden') },
+        };
+      }
+      if (status >= 500) {
+        return {
+          action: 'return',
+          result: { success: false, message: this.formatHttpStatusError(status, rawText, 'upstream error') },
+        };
+      }
+      if (status >= 400 && !this.looksLikeHtmlResponse(contentType, rawText) && rawText.trim()) {
+        return {
+          action: 'return',
+          result: { success: false, message: this.formatHttpStatusError(status, rawText, 'check-in failed') },
+        };
+      }
+      return { action: 'continue' };
+    }
+
+    const numericCode = typeof payload.code === 'number' && Number.isFinite(payload.code)
+      ? payload.code
+      : null;
+    const stringCode = typeof payload.code === 'string' ? payload.code.trim() : '';
+    const reason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
+    const reasonUpper = reason.toUpperCase();
+    const codeUpper = stringCode.toUpperCase();
+
+    const isUnauthorized = (
+      status === 401 ||
+      numericCode === 401 ||
+      codeUpper === 'UNAUTHORIZED' ||
+      codeUpper === 'UNAUTHENTICATED'
+    );
+    if (isUnauthorized) {
+      const detail = this.extractCheckinMessageFromRecord(payload) || 'unauthorized';
+      const message = /\b401\b/i.test(detail) ? detail : `HTTP 401: ${detail}`;
+      return { action: 'return', result: { success: false, message } };
+    }
+
+    const isExplicitFailure = (
+      status >= 400 ||
+      (numericCode !== null && numericCode !== 0) ||
+      (stringCode !== '' && !/^(0|ok|success)$/i.test(stringCode)) ||
+      payload.success === false ||
+      (typeof payload.error === 'string' && payload.error.trim().length > 0) ||
+      isPlainRecord(payload.error)
+    );
+
+    if (isExplicitFailure) {
+      let detail = this.extractCheckinMessageFromRecord(payload);
+
+      if (reasonUpper.includes('TURNSTILE') || codeUpper.includes('TURNSTILE')) {
+        if (!isManualVerificationRequiredMessage(detail)) {
+          detail = detail
+            ? `${detail} (Turnstile verification required)`
+            : 'Turnstile verification required';
+        }
+        return { action: 'return', result: { success: false, message: detail } };
+      }
+
+      if (reasonUpper === 'CHECKIN_DISABLED' || codeUpper === 'CHECKIN_DISABLED') {
+        if (!detail) {
+          detail = 'Check-in is disabled';
+        } else if (!isUnsupportedCheckinMessage(detail)) {
+          detail = `${detail} (CHECKIN_DISABLED)`;
+        }
+        return { action: 'return', result: { success: false, message: detail } };
+      }
+
+      if (
+        numericCode === 404 ||
+        numericCode === 405 ||
+        codeUpper === 'NOT_FOUND' ||
+        codeUpper === 'METHOD_NOT_ALLOWED'
+      ) {
+        return { action: 'continue' };
+      }
+
+      if (
+        reasonUpper === 'CHECKIN_ALREADY_CLAIMED' ||
+        codeUpper === 'CHECKIN_ALREADY_CLAIMED' ||
+        codeUpper === 'ALREADY_CHECKED_IN' ||
+        codeUpper === 'ALREADY_CLAIMED'
+      ) {
+        if (!detail) {
+          detail = '今日已签到';
+        } else if (!isAlreadyCheckedInMessage(detail)) {
+          detail = `${detail} (already claimed)`;
+        }
+        return { action: 'return', result: { success: false, message: detail } };
+      }
+
+      if (status === 409 || numericCode === 409) {
+        if (!detail || /^conflict$/i.test(detail)) {
+          detail = '本轮已签到';
+        }
+        return { action: 'return', result: { success: false, message: detail } };
+      }
+
+      if (!detail) {
+        detail = status >= 400
+          ? `HTTP ${status}: check-in failed`
+          : (numericCode !== null ? `Error code ${numericCode} from ${endpoint}` : 'Check-in failed');
+      } else if (status >= 500 && !/\b5\d\d\b/.test(detail)) {
+        detail = `HTTP ${status}: ${detail}`;
+      }
+
+      return { action: 'return', result: { success: false, message: detail } };
+    }
+
+    const data = isPlainRecord(payload.data) ? payload.data : payload;
+    const alreadyCheckedIn = (
+      data.already_checked_in === true ||
+      data.alreadyCheckedIn === true ||
+      data.already_claimed === true ||
+      data.alreadyClaimed === true ||
+      data.claimed === false ||
+      payload.already_checked_in === true ||
+      payload.alreadyCheckedIn === true ||
+      payload.already_claimed === true ||
+      payload.alreadyClaimed === true ||
+      payload.claimed === false
+    );
+    if (alreadyCheckedIn) {
+      const upstreamMsg = this.extractCheckinMessageFromRecord(payload);
+      const message = upstreamMsg && isAlreadyCheckedInMessage(upstreamMsg)
+        ? upstreamMsg
+        : '今日已签到';
+      return { action: 'return', result: { success: true, message } };
+    }
+
+    const reward = this.extractCheckinReward(data, payload);
+    const streak = this.parsePositiveInteger(data.streak ?? payload.streak);
+    const capped = (
+      data.capped === true ||
+      payload.capped === true ||
+      data.full === true ||
+      payload.full === true
+    );
+    const rawUpstreamMessage = this.extractCheckinMessageFromRecord(payload);
+
+    let message = '签到成功';
+    if (rawUpstreamMessage && !/^(ok|success|succeeded)$/i.test(rawUpstreamMessage)) {
+      message = rawUpstreamMessage;
+    } else if (capped && !reward) {
+      message = '签到成功（已达额度上限）';
+    } else if (reward && streak) {
+      message = `签到成功（连续 ${streak} 天）`;
+    }
+
+    return {
+      action: 'return',
+      result: {
+        success: true,
+        message,
+        ...(reward ? { reward } : {}),
+      },
+    };
+  }
+
+  private async discoverPluginCheckinEndpoints(baseUrl: string, baseOrigin: string): Promise<string[]> {
+    try {
+      const { fetch } = await import('undici');
+      const settingsUrl = `${baseUrl}/api/v1/settings/public`;
+      const requestOptions = await withSiteProxyRequestInit(settingsUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(SUB2API_PUBLIC_SETTINGS_TIMEOUT_MS),
+      });
+      const res = await fetch(settingsUrl, requestOptions);
+      if (!res.ok) return [];
+      const rawText = await res.text().catch(() => '');
+      const parsed = this.parseJsonObjectSafe(rawText);
+      if (!parsed) return [];
+
+      const settingsData = isPlainRecord(parsed.data) ? parsed.data : parsed;
+      const rawItems = Array.isArray(settingsData.custom_menu_items)
+        ? settingsData.custom_menu_items
+        : [];
+      if (rawItems.length === 0) return [];
+
+      const sortedItems = rawItems
+        .filter((item): item is Record<string, unknown> => isPlainRecord(item))
+        .slice()
+        .sort((left, right) => {
+          const leftOrder = typeof left.sort_order === 'number' && Number.isFinite(left.sort_order)
+            ? left.sort_order
+            : Number.MAX_SAFE_INTEGER;
+          const rightOrder = typeof right.sort_order === 'number' && Number.isFinite(right.sort_order)
+            ? right.sort_order
+            : Number.MAX_SAFE_INTEGER;
+          return leftOrder - rightOrder;
+        });
+
+      const endpoints: string[] = [];
+      const seen = new Set<string>();
+      for (const item of sortedItems) {
+        if (typeof item.visibility === 'string' && item.visibility.trim().toLowerCase() === 'admin') {
+          continue;
+        }
+        const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+        if (!rawUrl) continue;
+
+        let parsedItemUrl: URL;
+        try {
+          parsedItemUrl = new URL(rawUrl, `${baseUrl}/`);
+        } catch {
+          continue;
+        }
+
+        if (
+          (parsedItemUrl.protocol !== 'http:' && parsedItemUrl.protocol !== 'https:') ||
+          parsedItemUrl.origin !== baseOrigin
+        ) {
+          continue;
+        }
+
+        const normalizedPath = parsedItemUrl.pathname
+          .replace(/\/index\.html?$/i, '')
+          .replace(/\/+$/, '')
+          .toLowerCase() || '/';
+        const pluginEndpoint = SUB2API_MENU_PLUGIN_CHECKIN_ENDPOINTS[normalizedPath];
+        if (!pluginEndpoint || seen.has(pluginEndpoint)) continue;
+        seen.add(pluginEndpoint);
+        endpoints.push(pluginEndpoint);
+      }
+
+      return endpoints;
+    } catch {
+      return [];
+    }
+  }
+
+  // --- Check-in: Native Sub2API endpoints + menu-declared same-origin plugins ---
   async checkin(
-    _baseUrl: string,
-    _accessToken: string,
+    baseUrl: string,
+    accessToken: string,
   ): Promise<CheckinResult> {
-    return { success: false, message: 'Check-in is not supported by Sub2API' };
+    const managementBase = this.resolveManagementBaseUrl(baseUrl);
+    const parsedBase = parseHttpUrlCandidate(managementBase);
+    if (!parsedBase) {
+      return { success: false, message: SUB2API_CHECKIN_UNSUPPORTED_MESSAGE };
+    }
+    const normalizedBase = normalizeBaseUrl(parsedBase.toString());
+
+    for (const endpoint of SUB2API_NATIVE_CHECKIN_ENDPOINTS) {
+      try {
+        const res = await this.requestCheckinEndpoint(`${normalizedBase}${endpoint}`, accessToken);
+        const evaluated = this.evaluateCheckinResponse(endpoint, res);
+        if (evaluated.action === 'return') {
+          return evaluated.result;
+        }
+      } catch (err: any) {
+        return {
+          success: false,
+          message: err?.message || 'Check-in request failed',
+        };
+      }
+    }
+
+    const pluginEndpoints = await this.discoverPluginCheckinEndpoints(normalizedBase, parsedBase.origin);
+    for (const endpoint of pluginEndpoints) {
+      try {
+        const res = await this.requestCheckinEndpoint(`${normalizedBase}${endpoint}`, accessToken);
+        const evaluated = this.evaluateCheckinResponse(endpoint, res);
+        if (evaluated.action === 'return') {
+          return evaluated.result;
+        }
+      } catch (err: any) {
+        return {
+          success: false,
+          message: err?.message || 'Check-in request failed',
+        };
+      }
+    }
+
+    return { success: false, message: SUB2API_CHECKIN_UNSUPPORTED_MESSAGE };
   }
 
   // --- Balance ---

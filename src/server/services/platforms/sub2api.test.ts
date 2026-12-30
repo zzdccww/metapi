@@ -76,10 +76,329 @@ describe('Sub2ApiAdapter', () => {
     expect(await adapter.detect(baseUrl)).toBe(false);
   });
 
-  it('returns unsupported for checkin', async () => {
-    const result = await adapter.checkin('http://localhost', 'token');
+  it('returns unsupported for checkin when no native or plugin endpoints exist', async () => {
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/settings/public') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: { custom_menu_items: [] },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 404, message: 'not found' }));
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
     expect(result.success).toBe(false);
     expect(result.message).toContain('not supported');
+    expect(requestedUrls).toEqual([
+      'POST /api/v1/user/checkin',
+      'POST /api/v1/check-in',
+      'POST /api/v1/user/daily-checkin/claim',
+      'POST /api/v1/checkin',
+      'GET /api/v1/settings/public',
+    ]);
+  });
+
+  it('checks in via native /api/v1/user/checkin and short-circuits remaining probes', async () => {
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/user/checkin' && req.method === 'POST') {
+        expect(req.headers.authorization).toBe('Bearer jwt-token');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: {
+            amount: 2.5,
+            status: { claimed_today: true, amount: 2.5, total_count: 3, total_amount: 7.5 },
+          },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(`${baseUrl}/v1`, 'Bearer jwt-token');
+    expect(result).toEqual({
+      success: true,
+      message: '签到成功',
+      reward: '2.5',
+    });
+    expect(requestedUrls).toEqual(['POST /api/v1/user/checkin']);
+  });
+
+  it('short-circuits CHECKIN_ALREADY_CLAIMED on /api/v1/user/checkin', async () => {
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/user/checkin' && req.method === 'POST') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 400,
+          reason: 'CHECKIN_ALREADY_CLAIMED',
+          message: 'already claimed today',
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result).toEqual({
+      success: false,
+      message: 'already claimed today',
+    });
+    expect(requestedUrls).toEqual(['POST /api/v1/user/checkin']);
+  });
+
+  it('checks in via /api/v1/check-in and handles already_checked_in flag', async () => {
+    let attempt = 0;
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/check-in' && req.method === 'POST') {
+        attempt += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (attempt === 1) {
+          res.end(JSON.stringify({
+            code: 0,
+            message: 'ok',
+            data: { already_checked_in: false, reward_amount: 1.75 },
+          }));
+        } else {
+          res.end(JSON.stringify({
+            code: 0,
+            message: 'ok',
+            data: { already_checked_in: true, reward_amount: 0 },
+          }));
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '签到成功',
+      reward: '1.75',
+    });
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '今日已签到',
+    });
+  });
+
+  it('checks in via /api/v1/user/daily-checkin/claim even when earlier routes return SPA HTML', async () => {
+    let attempt = 0;
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/user/daily-checkin/claim' && req.method === 'POST') {
+        attempt += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          message: 'success',
+          data: attempt === 1
+            ? { claimed: true, reward: 3 }
+            : { claimed: false, reward: 3 },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body>SPA</body></html>');
+    });
+
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '签到成功',
+      reward: '3',
+    });
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '今日已签到',
+    });
+  });
+
+  it('short-circuits Turnstile requirement on /api/v1/checkin with clear Turnstile hint', async () => {
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/checkin' && req.method === 'POST') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 400,
+          reason: 'TURNSTILE_REQUIRED',
+          message: '请完成人机验证',
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result).toEqual({
+      success: false,
+      message: '请完成人机验证 (Turnstile verification required)',
+    });
+    expect(requestedUrls).toEqual([
+      'POST /api/v1/user/checkin',
+      'POST /api/v1/check-in',
+      'POST /api/v1/user/daily-checkin/claim',
+      'POST /api/v1/checkin',
+    ]);
+  });
+
+  it('short-circuits 401 unauthorized without probing remaining endpoints', async () => {
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/user/checkin' && req.method === 'POST') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 'UNAUTHORIZED',
+          message: 'token expired',
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'expired-jwt');
+    expect(result).toEqual({
+      success: false,
+      message: 'HTTP 401: token expired',
+    });
+    expect(requestedUrls).toEqual(['POST /api/v1/user/checkin']);
+  });
+
+  it('discovers and executes same-origin /checkin/ menu plugin (envelope + 409 conflict)', async () => {
+    let attempt = 0;
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/settings/public') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            custom_menu_items: [
+              { id: 'daily-checkin', url: `${baseUrl}/checkin/`, visibility: 'user', sort_order: 10 },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.url === '/api/checkin' && req.method === 'POST') {
+        attempt += 1;
+        if (attempt === 1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, data: { amount: 20 } }));
+        } else {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 409, message: '本轮已签到' }));
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '签到成功',
+      reward: '20',
+    });
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: false,
+      message: '本轮已签到',
+    });
+  });
+
+  it('discovers and executes same-origin /perks/ plugin (direct JSON + capped zero amount)', async () => {
+    let attempt = 0;
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/settings/public') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            custom_menu_items: [
+              { id: 'perks', url: '/perks/', visibility: 'user', sort_order: 0 },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.url === '/perks/api/checkin' && req.method === 'POST') {
+        attempt += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (attempt === 1) {
+          res.end(JSON.stringify({ amount: 3.5, streak: 4 }));
+        } else {
+          res.end(JSON.stringify({ amount: 0, capped: true, cap: 50, streak: 5 }));
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '签到成功（连续 4 天）',
+      reward: '3.5',
+    });
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '签到成功（已达额度上限）',
+    });
+  });
+
+  it('discovers and executes same-origin /claim/ plugin and ignores cross-origin or admin menu items', async () => {
+    let attempt = 0;
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/settings/public') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            custom_menu_items: [
+              { id: 'external', url: 'https://evil.example/checkin/', visibility: 'user', sort_order: 0 },
+              { id: 'admin-only', url: `${baseUrl}/perks/`, visibility: 'admin', sort_order: 1 },
+              { id: 'claim', url: `${baseUrl}/claim/`, visibility: 'user', sort_order: 2 },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.url === '/claim/api/daily' && req.method === 'POST') {
+        attempt += 1;
+        if (attempt === 1) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ amount: 1.25 }));
+        } else {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: '今日已领取' }));
+        }
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: true,
+      message: '签到成功',
+      reward: '1.25',
+    });
+    expect(requestedUrls).not.toContain('POST /api/checkin');
+    expect(requestedUrls).not.toContain('POST /perks/api/checkin');
+
+    expect(await adapter.checkin(baseUrl, 'jwt-token')).toEqual({
+      success: false,
+      message: '今日已领取',
+    });
   });
 
   it('fetches balance from /api/v1/auth/me', async () => {

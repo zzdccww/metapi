@@ -209,7 +209,7 @@ Sub2API 常见 JWT 短期会话机制，和传统 NewAPI 站点差异较大。�
 
 1. 在「凭证模式」里选择 Session 模式，分别粘贴 F12 界面中的 `auth_token`、`refresh_token`、`token_expires_at` 字段进行验证，无需配置用户 ID。
 2. 不要使用账号密码登录，Metapi 不支持代替 Sub2API 做登录
-3. Sub2API 通常为订阅制使用，不支持签到；如果你只关心代理调用，也可以直接改用 API Key 模式
+3. **自动签到支持**：Metapi 支持常见 Sub2API 社区原生签到端点（`/api/v1/user/checkin`、`/api/v1/check-in`、`/api/v1/user/daily-checkin/claim`、`/api/v1/checkin`）及同域自定义菜单签到插件（`/checkin/`、`/perks/`、`/claim/`），并在配置了 `refresh_token` 时支持到期前预刷新与 401 自动续期重试；对于未提供签到接口或开启了 Turnstile 校验的站点，会自动标记为 `skipped` 而不误报故障。如果你只关心代理调用，也可以直接改用 API Key 模式
 4. 若 `GET /v1/models` 为空，先确认该账号下已有可用用户 API Key，Metapi 会再尝试用它发现模型
 
 ---

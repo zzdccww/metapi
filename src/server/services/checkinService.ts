@@ -7,7 +7,13 @@ import { reportTokenExpired } from './alertService.js';
 import { refreshBalance } from './balanceService.js';
 import { parseCheckinRewardAmount } from './checkinRewardParser.js';
 import {
+  isAlreadyCheckedInMessage,
+  isManualVerificationRequiredMessage,
+  isUnsupportedCheckinMessage,
+} from './checkinMessageClassification.js';
+import {
   getPlatformUserIdFromExtraConfig,
+  getSub2ApiAuthFromExtraConfig,
   guessPlatformUserIdFromUsername,
   mergeAccountExtraConfig,
   resolveProxyUrlFromExtraConfig,
@@ -17,6 +23,11 @@ import { autoReloginAccount } from './accountAutoReloginService.js';
 import { setAccountRuntimeHealth } from './accountHealthService.js';
 import { formatUtcSqlDateTime } from './localTimeService.js';
 import { withAccountProxyOverride } from './siteProxy.js';
+import {
+  isManagedSub2ApiTokenDue,
+  isSub2ApiPlatform,
+} from './sub2apiManagedAuth.js';
+import { refreshSub2ApiManagedSessionSingleflight } from './sub2apiRefreshSingleflight.js';
 
 type CheckinExecutionStatus = 'success' | 'failed' | 'skipped';
 
@@ -44,56 +55,21 @@ function isSiteDisabled(status?: string | null): boolean {
   return (status || 'active') === 'disabled';
 }
 
-function isAlreadyCheckedInMessage(message?: string | null): boolean {
-  if (!message) return false;
-  const text = message.trim();
-  if (!text) return false;
-  const normalized = text.toLowerCase();
-  return (
-    normalized.includes('already checked in') ||
-    normalized.includes('already signed') ||
-    normalized.includes('already sign in') ||
-    text.includes('\u4eca\u65e5\u5df2\u7b7e\u5230') ||
-    text.includes('\u4eca\u5929\u5df2\u7b7e\u5230') ||
-    text.includes('\u4eca\u5929\u5df2\u7ecf\u7b7e\u5230') ||
-    text.includes('\u4eca\u65e5\u5df2\u7ecf\u7b7e\u5230') ||
-    text.includes('\u5df2\u7ecf\u7b7e\u5230') ||
-    text.includes('\u5df2\u7b7e\u5230') ||
-    text.includes('\u91cd\u590d\u7b7e\u5230') ||
-    text.includes('\u7b7e\u5230\u8fc7')
-  );
-}
-
-function isUnsupportedCheckinMessage(message?: string | null): boolean {
-  if (!message) return false;
-  const text = message.toLowerCase();
-  return (
-    text.includes('invalid url (post /api/user/checkin)') ||
-    (text.includes('http 404') && text.includes('/api/user/checkin')) ||
-    text.includes('checkin endpoint not found') ||
-    text.includes('check-in is not supported') ||
-    text.includes('checkin is not supported') ||
-    text.includes('does not support checkin') ||
-    text.includes('not support checkin')
-  );
-}
-
-function isManualVerificationRequiredMessage(message?: string | null): boolean {
-  if (!message) return false;
-  const text = message.toLowerCase();
-  return (
-    text.includes('turnstile token \u4e3a\u7a7a') ||
-    (text.includes('turnstile') && (text.includes('token') || text.includes('\u6821\u9a8c') || text.includes('\u9a8c\u8bc1')))
-  );
-}
-
 function shouldAttemptAutoRelogin(message?: string | null): boolean {
   if (!message) return false;
+  if (
+    isManualVerificationRequiredMessage(message) ||
+    isUnsupportedCheckinMessage(message) ||
+    isAlreadyCheckedInMessage(message)
+  ) {
+    return false;
+  }
   if (isTokenExpiredError({ message })) return true;
 
   const text = message.toLowerCase();
   if (text.includes('new-api-user')) return true;
   if (text.includes('access token')) return true;
+  if (text.includes('unauthorized')) return true;
   return false;
 }
 
@@ -172,17 +148,57 @@ export async function checkinAccount(accountId: number, options?: { skipEvent?: 
   const accountProxyUrl = resolveProxyUrlFromExtraConfig(account.extraConfig);
   let activeAccessToken = account.accessToken;
   const checkinStartedAt = Date.now();
-  let result = await withAccountProxyOverride(accountProxyUrl,
+
+  if (isSub2ApiPlatform(site.platform)) {
+    const managedAuth = getSub2ApiAuthFromExtraConfig(activeExtraConfig);
+    if (managedAuth?.refreshToken && isManagedSub2ApiTokenDue(managedAuth.tokenExpiresAt)) {
+      try {
+        const refreshed = await refreshSub2ApiManagedSessionSingleflight({
+          account,
+          site,
+          currentAccessToken: activeAccessToken,
+          currentExtraConfig: activeExtraConfig,
+        });
+        activeAccessToken = refreshed.accessToken;
+        activeExtraConfig = refreshed.extraConfig;
+      } catch {}
+    }
+  }
+
+  const runCheckin = () => withAccountProxyOverride(accountProxyUrl,
     () => adapter.checkin(site.url, activeAccessToken, activePlatformUserId));
 
+  let result = await runCheckin();
+
   if (!result.success && shouldAttemptAutoRelogin(result.message)) {
-    const refreshed = await autoReloginAccount(account, site);
-    if (refreshed) {
-      activeAccessToken = refreshed.accessToken;
-      activePlatformUserId = refreshed.platformUserId;
-      activeExtraConfig = refreshed.extraConfig;
-      result = await withAccountProxyOverride(accountProxyUrl,
-        () => adapter.checkin(site.url, activeAccessToken, activePlatformUserId));
+    const canTryManagedSub2ApiRefresh =
+      isSub2ApiPlatform(site.platform)
+      && !!getSub2ApiAuthFromExtraConfig(activeExtraConfig)?.refreshToken;
+
+    if (canTryManagedSub2ApiRefresh) {
+      try {
+        const refreshed = await refreshSub2ApiManagedSessionSingleflight({
+          account,
+          site,
+          currentAccessToken: activeAccessToken,
+          currentExtraConfig: activeExtraConfig,
+        });
+        activeAccessToken = refreshed.accessToken;
+        activeExtraConfig = refreshed.extraConfig;
+        result = await runCheckin();
+      } catch (refreshErr: any) {
+        if (refreshErr?.message) {
+          result = { success: false, message: refreshErr.message };
+        }
+      }
+    } else {
+      const refreshed = await autoReloginAccount(account, site);
+      if (refreshed) {
+        activeAccessToken = refreshed.accessToken;
+        activePlatformUserId = refreshed.platformUserId;
+        activeExtraConfig = refreshed.extraConfig;
+        result = await runCheckin();
+      }
     }
   }
 

@@ -69,4 +69,27 @@ describe('failureReasonService', () => {
     expect(result.code).toBe('checkin_not_supported');
     expect(result.category).toBe('site');
   });
+
+  it('classifies disabled checkin, english turnstile, and already-claimed phrases', () => {
+    expect(classifyFailureReason({ message: 'Check-in is disabled', status: 'skipped' })).toMatchObject({
+      code: 'checkin_not_supported',
+      category: 'site',
+    });
+    expect(classifyFailureReason({ message: '签到功能未开启', status: 'skipped' })).toMatchObject({
+      code: 'checkin_not_supported',
+      category: 'site',
+    });
+    expect(classifyFailureReason({ message: 'Turnstile verification required', status: 'skipped' })).toMatchObject({
+      code: 'manual_turnstile_required',
+      category: 'verification',
+    });
+    expect(classifyFailureReason({ message: '今日已领取', status: 'success' })).toMatchObject({
+      code: 'already_checked_in',
+      category: 'state',
+    });
+    expect(classifyFailureReason({ message: 'already claimed today', status: 'success' })).toMatchObject({
+      code: 'already_checked_in',
+      category: 'state',
+    });
+  });
 });

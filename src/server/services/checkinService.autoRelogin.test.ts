@@ -14,6 +14,7 @@ const selectAllMock = vi.fn();
 const selectGetMock = vi.fn();
 const insertValuesMock = vi.fn();
 const updateSetMock = vi.fn();
+const undiciFetchMock = vi.fn();
 
 type RewardBalanceFreshnessChecker = (
   balance: unknown,
@@ -100,6 +101,10 @@ vi.mock('./accountCredentialService.js', () => ({
   decryptAccountPassword: (...args: unknown[]) => decryptPasswordMock(...args),
 }));
 
+vi.mock('undici', () => ({
+  fetch: (...args: unknown[]) => undiciFetchMock(...args),
+}));
+
 describe('checkinService auto relogin', () => {
   it('allows balance-delta reward inference at exactly the 10-minute freshness boundary', async () => {
     const isFresh = await getRewardBalanceFreshnessChecker();
@@ -140,6 +145,7 @@ describe('checkinService auto relogin', () => {
     selectGetMock.mockReset();
     insertValuesMock.mockReset();
     updateSetMock.mockReset();
+    undiciFetchMock.mockReset();
   });
 
   it('retries checkin with the authoritative login ID and preserves merged auto-relogin config', async () => {
@@ -616,6 +622,234 @@ describe('checkinService auto relogin', () => {
     expect(firstInsertPayload?.status).toBe('skipped');
     expect(firstInsertPayload?.message).toBe('站点开启了 Turnstile 校验，需要人工签到');
     expect(refreshBalanceMock).not.toHaveBeenCalled();
+    expect(notifyMock).not.toHaveBeenCalled();
+  });
+
+  it('proactively refreshes sub2api managed token before checkin when near expiry', async () => {
+    selectAllMock.mockReturnValue([
+      {
+        accounts: {
+          id: 21,
+          username: 'sub2-proactive',
+          accessToken: 'expiring-jwt',
+          status: 'active',
+          extraConfig: JSON.stringify({
+            sub2apiAuth: {
+              refreshToken: 'refresh-token-1',
+              tokenExpiresAt: Date.now() + 30_000,
+            },
+          }),
+        },
+        sites: {
+          id: 21,
+          name: 'sub2-site',
+          url: 'https://sub2.example.com',
+          platform: 'sub2api',
+        },
+      },
+    ]);
+
+    undiciFetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        code: 0,
+        message: 'success',
+        data: {
+          access_token: 'fresh-jwt',
+          refresh_token: 'refresh-token-2',
+          expires_in: 3600,
+        },
+      }),
+    });
+    adapterMock.checkin.mockResolvedValueOnce({ success: true, message: '签到成功', reward: '2.5' });
+
+    const { checkinAccount } = await import('./checkinService.js');
+    const result = await checkinAccount(21);
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('success');
+    expect(adapterMock.checkin).toHaveBeenCalledTimes(1);
+    expect(adapterMock.checkin.mock.calls[0]?.[1]).toBe('fresh-jwt');
+    expect(adapterMock.login).not.toHaveBeenCalled();
+    expect(reportTokenExpiredMock).not.toHaveBeenCalled();
+    expect(updateSetMock.mock.calls.some((call) => call[0]?.accessToken === 'fresh-jwt')).toBe(true);
+  });
+
+  it('retries sub2api checkin once via managed refresh token on 401 unauthorized', async () => {
+    selectAllMock.mockReturnValue([
+      {
+        accounts: {
+          id: 22,
+          username: 'sub2-retry',
+          accessToken: 'expired-jwt',
+          status: 'active',
+          extraConfig: JSON.stringify({
+            sub2apiAuth: {
+              refreshToken: 'refresh-token-a',
+            },
+          }),
+        },
+        sites: {
+          id: 22,
+          name: 'sub2-site',
+          url: 'https://sub2.example.com',
+          platform: 'sub2api',
+        },
+      },
+    ]);
+
+    adapterMock.checkin
+      .mockResolvedValueOnce({ success: false, message: 'HTTP 401: token expired' })
+      .mockResolvedValueOnce({ success: true, message: '签到成功', reward: '1.5' });
+    undiciFetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        code: 0,
+        message: 'success',
+        data: {
+          access_token: 'refreshed-jwt',
+          refresh_token: 'refresh-token-b',
+          expires_in: 3600,
+        },
+      }),
+    });
+
+    const { checkinAccount } = await import('./checkinService.js');
+    const result = await checkinAccount(22);
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('success');
+    expect(adapterMock.checkin).toHaveBeenCalledTimes(2);
+    expect(adapterMock.checkin.mock.calls[0]?.[1]).toBe('expired-jwt');
+    expect(adapterMock.checkin.mock.calls[1]?.[1]).toBe('refreshed-jwt');
+    expect(adapterMock.login).not.toHaveBeenCalled();
+    expect(reportTokenExpiredMock).not.toHaveBeenCalled();
+  });
+
+  it('surfaces refresh failure and reports token expired when sub2api managed refresh fails', async () => {
+    selectAllMock.mockReturnValue([
+      {
+        accounts: {
+          id: 23,
+          username: 'sub2-refresh-fail',
+          accessToken: 'expired-jwt',
+          status: 'active',
+          extraConfig: JSON.stringify({
+            sub2apiAuth: {
+              refreshToken: 'bad-refresh-token',
+            },
+          }),
+        },
+        sites: {
+          id: 23,
+          name: 'sub2-site',
+          url: 'https://sub2.example.com',
+          platform: 'sub2api',
+        },
+      },
+    ]);
+
+    adapterMock.checkin.mockResolvedValueOnce({ success: false, message: 'HTTP 401: unauthorized' });
+    undiciFetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      text: async () => JSON.stringify({
+        code: 401,
+        message: 'invalid refresh token',
+        reason: 'REFRESH_TOKEN_INVALID',
+      }),
+    });
+
+    const { checkinAccount } = await import('./checkinService.js');
+    const result = await checkinAccount(23);
+
+    expect(result.success).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain('sub2api token refresh failed: HTTP 401: invalid refresh token (REFRESH_TOKEN_INVALID)');
+    expect(adapterMock.login).not.toHaveBeenCalled();
+    expect(reportTokenExpiredMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats sub2api already-claimed, disabled, and english turnstile messages accurately', async () => {
+    const cases = [
+      { id: 24, message: '今日已领取', expectedStatus: 'success', scheduleMode: 'interval' as const },
+      { id: 25, message: 'already claimed today', expectedStatus: 'success', scheduleMode: 'interval' as const },
+      { id: 26, message: 'Check-in is disabled', expectedStatus: 'skipped', scheduleMode: 'cron' as const },
+      { id: 27, message: 'Turnstile verification required', expectedStatus: 'skipped', scheduleMode: 'cron' as const },
+    ];
+
+    const { checkinAccount } = await import('./checkinService.js');
+    for (const item of cases) {
+      selectAllMock.mockReturnValue([
+        {
+          accounts: {
+            id: item.id,
+            username: `sub2-${item.id}`,
+            accessToken: 'jwt',
+            status: 'active',
+            extraConfig: null,
+          },
+          sites: {
+            id: item.id,
+            name: 'sub2-site',
+            url: 'https://sub2.example.com',
+            platform: 'sub2api',
+          },
+        },
+      ]);
+      updateSetMock.mockClear();
+      notifyMock.mockClear();
+      adapterMock.checkin.mockResolvedValueOnce({ success: false, message: item.message });
+
+      const result = await checkinAccount(item.id, { scheduleMode: item.scheduleMode });
+      expect(result.success).toBe(true);
+      expect(result.status).toBe(item.expectedStatus);
+      expect(notifyMock).not.toHaveBeenCalled();
+      if (item.scheduleMode === 'interval') {
+        expect(updateSetMock).not.toHaveBeenCalledWith(expect.objectContaining({ lastCheckinAt: expect.any(String) }));
+      }
+    }
+  });
+
+  it('does not trigger managed token refresh on invalid turnstile token errors', async () => {
+    selectAllMock.mockReturnValue([
+      {
+        accounts: {
+          id: 28,
+          username: 'sub2-turnstile',
+          accessToken: 'jwt-valid',
+          status: 'active',
+          extraConfig: JSON.stringify({
+            sub2apiAuth: {
+              refreshToken: 'refresh-unused',
+              tokenExpiresAt: Date.now() + 2 * 60 * 60 * 1000,
+            },
+          }),
+        },
+        sites: {
+          id: 28,
+          name: 'sub2-turnstile-site',
+          url: 'https://sub2.example.com',
+          platform: 'sub2api',
+        },
+      },
+    ]);
+
+    adapterMock.checkin.mockResolvedValueOnce({
+      success: false,
+      message: 'Invalid turnstile token',
+    });
+
+    const { checkinAccount } = await import('./checkinService.js');
+    const result = await checkinAccount(28);
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('skipped');
+    expect(undiciFetchMock).not.toHaveBeenCalled();
+    expect(adapterMock.checkin).toHaveBeenCalledTimes(1);
+    expect(reportTokenExpiredMock).not.toHaveBeenCalled();
     expect(notifyMock).not.toHaveBeenCalled();
   });
 });
