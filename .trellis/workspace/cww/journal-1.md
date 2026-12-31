@@ -276,3 +276,40 @@ Topics: [.trellis/spec/backend/sub2api-checkin.md](../../spec/backend/sub2api-ch
 ### Next Steps
 
 - Verify branch Docker image build (ghcr.io/zzdccww/metapi:metapi-evolution), redeploy, and smoke-test live check-in across native, plugin, refresh_token, Turnstile, and unsupported Sub2API sites.
+
+
+## Session 10: Integrate opt-in Yunyan human verification solver
+<!-- trellis-session: v=3 fp=cb867ebce59c0755 -->
+
+**Date**: 2026-12-30
+**Task**: Integrate opt-in Yunyan human verification solver
+**Branch**: `metapi-evolution`
+
+### Summary
+
+Designed, implemented, review-hardened, and verified the opt-in Yunyan (`https://cloudflare.pigeonw.com/docs`) human verification solver v1 for Metapi (Yunyan-specific protocol; multi-provider abstraction is future work). Default-off KV settings require no database migration and enforce URL-bound tokens, production HTTPS with explicit loopback-only test exception, redirect rejection, transactional settings saves, backup/env-baseline factory-reset rules, third-party data allowlisting with explicit authenticated-proxy opt-in, ephemeral verification cookie isolation, control-plane vs data-plane solver exclusion, replay safety for non-idempotent methods, ALS deadlines with per-business-task submit budget, bounded response reads with linear challenge parsers, and Sub2API Turnstile check-in single retry.
+Topics: [.trellis/spec/backend/human-verification-solver.md](../../spec/backend/human-verification-solver.md), [.trellis/spec/backend/sub2api-checkin.md](../../spec/backend/sub2api-checkin.md), [.trellis/spec/backend/upstream-response-safety.md](../../spec/backend/upstream-response-safety.md), [docs/superpowers/specs/2026-12-30-human-verification-solver-design.md](../../../docs/superpowers/specs/2026-12-30-human-verification-solver-design.md)
+
+### Main Changes
+
+- `src/server/shared/captchaSolverSettings.ts`, `src/server/services/captchaSolverSettingsService.ts`, `src/server/config.ts`, `src/server/runtimeSettingsHydration.ts`, `src/server/contracts/settingsRoutePayloads.ts`, `src/server/routes/api/settings.ts`, `src/server/services/backupService.ts`, `src/server/services/factoryResetService.ts`: added KV settings with URL-bound token lifecycle, production HTTPS + loopback-only `CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP` exception, transactional saves with error redaction, backup exclusion of token/binding/auth-proxy consent (and base-URL-change revocation on import), and env-baseline factory reset with runtime state clearing.
+- `src/server/services/captchaSolverService.ts`: implemented Yunyan-coupled client (`/cf_clearance`, `/turnstile`, `/result`, `/balance`, plus unused `/recaptcha_v3` & `/recaptcha_enterprise` helpers) with sanitized target URLs, allowlisted JSON bodies, `redirect: 'error'`, default-denied authenticated HTTP(S) proxy sharing (explicit opt-in), secret/credential redaction, bounded polling, 20m `(origin, HTTP proxy)` cache, singleflight, selective 10m breaker (`402 ERROR_ZERO_BALANCE` / `429 ERROR_DAILY_LIMIT` only; ordinary rate/concurrency `429` and `503` do not trip it), and `/balance` test (documented by provider as non-billing; resets breaker only for the active bound credential).
+- `src/server/services/controlPlaneDeadline.ts`, `src/server/services/controlPlaneShield.ts`, `src/server/services/platforms/{base,newApi,newApiShield,sub2api}.ts`, `src/server/services/checkinService.ts`, `src/server/routes/api/accounts.ts`, `src/server/services/siteProxy.ts`: propagated ALS deadlines and shared 1-submit-per-business-task budgets, enforced default-deny replay on `POST`/`PUT`/`PATCH`/`DELETE` (explicit opt-in only for login and daily check-in), separated ephemeral shield cookies from persistent returned/stored cookies, added 10 MiB bounded response reads with `responseTruncated` fail-closed handling, replaced quadratic Aliyun challenge regexes with linear scanners, kept Tunnel/Error 1033 errors out of `shieldBlocked`, and implemented Sub2API Turnstile sitekey discovery + single retry.
+- `src/server/services/proxyUsageFallbackService.ts`, `src/server/services/modelPricingService.ts`, `src/server/services/proxyBilling.ts`: excluded the solver from data-plane completion paths (`allowCloudflareSolver: false` / `allowCaptchaSolver: false`) under shared 8s deadlines.
+- `src/web/api.ts`, `src/web/pages/Settings.tsx`, `src/web/pages/settings/CaptchaSolverSection.tsx`: added dedicated settings card with third-party data-sharing disclosure, authenticated-proxy warning, base-URL-change credential/consent reset, and connectivity test.
+- `docs/superpowers/specs/2026-12-30-human-verification-solver-design.md`, `.trellis/spec/backend/human-verification-solver.md`, `.trellis/spec/backend/{sub2api-checkin,upstream-response-safety,index}.md`, `.trellis/index.md`, `.trellis/research/sub2api-checkin-probing.md`, `docs/{configuration,faq,upstream-integration}.md`: finalized design rationale/ADRs, authoritative runtime/acceptance contract, failure classification matrix, and synced public docs.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0a4b5f5` | feat: add opt-in Yunyan human verification solver with security boundaries |
+
+### Testing
+
+- Full `npm test`: initial run across 526 files yielded 520 passed, 2 skipped (external MySQL/PostgreSQL live suites), and 4 Windows timeout failures (0 assertion failures); 3,399 passed, 7 timed out, 73 skipped (3,479 total). Isolated reruns passed `src/server/routes/api/oauth.test.ts` (61/61) and, with `--testTimeout=60000`, `src/server/db/migrate.test.ts` (11/11), `src/server/db/schemaParity.live.test.ts` (SQLite 1/1, MySQL/PG skipped), and `src/server/db/schemaUpgrade.live.test.ts` (SQLite 1/1, MySQL/PG skipped) — net 524/524 runnable suites and 3,467/3,467 runnable tests passed (12 external-DB tests skipped).
+- `npm run typecheck` (web/web:test/server/desktop), `npm run repo:drift-check` (Violations: 0; 3 pre-existing tracked debt entries), `npm run build:server`, `npm run build:web`, and `npm run docs:build` all exited 0.
+
+### Next Steps
+
+- Build a clean deployment image from `0a4b5f5` and smoke-test in production with the solver initially disabled, then test `/balance` and one HTTP(S)-proxied site after explicit operator configuration.
