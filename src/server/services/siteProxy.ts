@@ -421,6 +421,23 @@ export async function resolveSiteProxyUrlByRequestUrl(requestUrl: string): Promi
   return resolved.proxyUrl;
 }
 
+export async function resolveEffectiveSiteProxyUrl(requestUrl: string): Promise<string | null> {
+  const alsOverride = accountProxyOverride.getStore();
+  if (alsOverride) return alsOverride;
+  return resolveSiteProxyUrlByRequestUrl(requestUrl);
+}
+
+export function isHttpSiteProxyUrl(proxyUrl: string | null | undefined): boolean {
+  const normalized = normalizeSiteProxyUrl(proxyUrl);
+  if (!normalized) return false;
+  try {
+    const parsed = new URL(normalized);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export async function withSiteProxyRequestInit(
   requestUrl: string,
   options?: UndiciRequestInit,

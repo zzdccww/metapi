@@ -6,6 +6,11 @@ import {
   buildNewApiCookieCandidates,
   fetchJsonWithShieldCookieRetry,
 } from './platforms/newApiShield.js';
+import {
+  combineAbortSignals,
+  getControlPlaneDeadlineScope,
+  runWithControlPlaneDeadline,
+} from './controlPlaneDeadline.js';
 
 const PRICE_CACHE_TTL_MS = 10 * 60 * 1000;
 const PRICE_CACHE_FAILURE_TTL_MS = 60 * 1000;
@@ -81,6 +86,8 @@ export interface EstimateProxyCostInput {
   cacheCreationTokens?: number;
   promptTokensIncludeCache?: boolean | null;
   billingPricingOverride?: ProxyBillingPricingOverride | null;
+  /** Set false on the downstream data plane to forbid CAPTCHA solver calls. */
+  allowCaptchaSolver?: boolean;
 }
 
 interface ModelGroupPricing {
@@ -380,16 +387,22 @@ function normalizeOneHubPricingPayload(availablePayload: unknown, groupPayload: 
 
 async function fetchJson(url: string, options?: UndiciRequestInit): Promise<unknown> {
   const { fetch } = await import('undici');
-  const controller = new AbortController();
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-    controller.abort();
-  }, PRICING_FETCH_TIMEOUT_MS);
+  const scope = getControlPlaneDeadlineScope();
+  const remainingMs = scope
+    ? Math.max(1, scope.deadlineMs - Date.now())
+    : PRICING_FETCH_TIMEOUT_MS;
+  const timeoutMs = Math.max(1, Math.min(PRICING_FETCH_TIMEOUT_MS, remainingMs));
+  const combined = combineAbortSignals([
+    scope?.signal,
+    options?.signal,
+    AbortSignal.timeout(timeoutMs),
+  ]);
 
   try {
     const response = await fetch(url, {
       ...(await withSiteProxyRequestInit(url, {
         ...options,
-        signal: controller.signal,
+        signal: combined.signal,
         body: options?.body ?? undefined,
         headers: {
           'Content-Type': 'application/json',
@@ -411,15 +424,12 @@ async function fetchJson(url: string, options?: UndiciRequestInit): Promise<unkn
       return null;
     }
   } catch (error: any) {
-    if (error?.name === 'AbortError') {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
       throw new Error(`pricing fetch timeout (${Math.round(PRICING_FETCH_TIMEOUT_MS / 1000)}s)`);
     }
     throw error;
   } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-      timeoutHandle = null;
-    }
+    combined.cleanup();
   }
 }
 
@@ -440,11 +450,16 @@ function buildTokenCandidates(input: EstimateProxyCostInput): string[] {
   return Array.from(new Set(candidates));
 }
 
-async function fetchCommonPricing(baseUrl: string, token?: string, sitePlatform?: string): Promise<PricingData | null> {
+async function fetchCommonPricing(
+  baseUrl: string,
+  token?: string,
+  sitePlatform?: string,
+  allowCaptchaSolver = true,
+): Promise<PricingData | null> {
   const normalizedPlatform = (sitePlatform || '').trim().toLowerCase();
   const shouldTryShieldCookie = !!token && (normalizedPlatform === 'anyrouter' || token.includes('='));
   if (shouldTryShieldCookie) {
-    const payload = await fetchJsonViaNewApiShield(`${baseUrl}/api/pricing`, token!);
+    const payload = await fetchJsonViaNewApiShield(`${baseUrl}/api/pricing`, token!, allowCaptchaSolver);
     const data = normalizeCommonPricingPayload(payload);
     if (data) return data;
   }
@@ -522,25 +537,39 @@ async function fetchPricingData(input: EstimateProxyCostInput): Promise<PricingD
   assertOrcaRouterTokenTransport(input.site.platform, input.site.url);
   const baseUrl = normalizeUrl(input.site.url);
   const tokenCandidates = buildTokenCandidates(input);
+  const allowCaptchaSolver = input.allowCaptchaSolver !== false;
 
   const fetcher = input.site.platform === 'one-hub' || input.site.platform === 'done-hub'
     ? (baseUrl: string, token?: string) => fetchOneHubPricing(baseUrl, token)
-    : (baseUrl: string, token?: string) => fetchCommonPricing(baseUrl, token, input.site.platform);
+    : (baseUrl: string, token?: string) => fetchCommonPricing(baseUrl, token, input.site.platform, allowCaptchaSolver);
 
-  for (const token of tokenCandidates) {
-    try {
-      const data = await fetcher(baseUrl, token);
-      if (data && data.models.size > 0) return data;
-    } catch {}
-  }
-
-  // Some sites expose pricing publicly.
   try {
-    const data = await fetcher(baseUrl, undefined);
-    if (data && data.models.size > 0) return data;
-  } catch {}
+    return await runWithControlPlaneDeadline(
+      {
+        timeoutMs: PRICING_FETCH_TIMEOUT_MS,
+        maxSolverSubmits: allowCaptchaSolver ? 1 : 0,
+        timeoutMessage: `pricing fetch timeout (${Math.round(PRICING_FETCH_TIMEOUT_MS / 1000)}s)`,
+      },
+      async () => {
+        for (const token of tokenCandidates) {
+          try {
+            const data = await fetcher(baseUrl, token);
+            if (data && data.models.size > 0) return data;
+          } catch {}
+        }
 
-  return null;
+        // Some sites expose pricing publicly.
+        try {
+          const data = await fetcher(baseUrl, undefined);
+          if (data && data.models.size > 0) return data;
+        } catch {}
+
+        return null;
+      },
+    );
+  } catch {
+    return null;
+  }
 }
 
 async function getPricingDataCached(input: EstimateProxyCostInput): Promise<PricingData | null> {
@@ -905,10 +934,21 @@ export async function estimateProxyCost(input: EstimateProxyCostInput): Promise<
   }
 }
 
-async function fetchJsonViaNewApiShield(url: string, token: string): Promise<unknown> {
+async function fetchJsonViaNewApiShield(
+  url: string,
+  token: string,
+  allowCaptchaSolver: boolean,
+): Promise<unknown> {
+  const scope = getControlPlaneDeadlineScope();
   for (const cookie of buildNewApiCookieCandidates(token)) {
+    if (scope && Date.now() >= scope.deadlineMs) break;
     const result = await fetchJsonWithShieldCookieRetry(url, {
       headers: { Cookie: cookie },
+      signal: scope?.signal,
+    }, {
+      allowCloudflareSolver: allowCaptchaSolver,
+      signal: scope?.signal,
+      deadlineMs: scope?.deadlineMs,
     });
     if (result.data) return result.data;
   }

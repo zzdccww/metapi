@@ -32,7 +32,7 @@
 
 1. **拒绝盲扫未声明的插件路径**：插件路径只在原生端点未命中时，根据 `/api/v1/settings/public` 中 `custom_menu_items` 的实际声明按 `sort_order` 顺序映射触发，减少无效 POST 请求和误命中风险。
 2. **拒绝跨源或 `visibility: 'admin'` 菜单项**：如 ArcaBox 的 `custom_menu_items` 包含第三方域名 `https://catfk.com/...`。若不强制 `http:`/`https:` 且 `parsedItemUrl.origin === baseOrigin`，会将用户 Sub2API 会话 JWT 泄露给第三方站点。
-3. **拒绝绕过 Turnstile / 验证码**：遇到 `TURNSTILE*` 错误码或校验提示立即短路返回，由 `checkinService.ts` 归类为 `skipped`（`manual_turnstile_required`），不触发失败告警。
+3. **默认短路 Turnstile（可选求解扩展）**：默认遇到 `TURNSTILE*` 错误码或校验提示立即短路返回，由 `checkinService.ts` 归类为 `skipped`（`manual_turnstile_required`），不触发失败告警。后续新增的显式可选能力（管理员配置云验 Token 后单次求解并 `{ turnstile_token }` 重试、失败仍降级 `skipped`）见 [human-verification-solver.md](../spec/backend/human-verification-solver.md)。
 4. **拒绝在失败语义上继续探测下一个端点**：仅在 HTTP `404`/`405`、HTTP 200 信封 `code` 为 `404`/`405`/`NOT_FOUND`/`METHOD_NOT_ALLOWED` 或非 JSON / SPA HTML 回退页时继续下一候选端点；对 `401`/`403`/`409`/`>=500`、Turnstile、`CHECKIN_DISABLED`、已签到或网络异常立即短路，避免放大上游压力或触发 401 误判。
 5. **拒绝在无奖励的合成消息中拼接连续天数数字**：`checkinService.ts` 与 `accountsOverviewService.ts` 在 `log.reward` 为空时会回退调用 `parseCheckinRewardAmount(log.message)`；若封顶 0 奖励消息包含 `连续 N 天`，会把天数误解析为 USD 奖励金额。因此仅当存在有效 `reward` 时附带 `（连续 N 天）`，封顶无奖励固定返回 `签到成功（已达额度上限）`。
 6. **拒绝三处重复维护消息关键词表**：将已签到、不支持/未开启、Turnstile 校验识别抽取至单一真源 `src/server/services/checkinMessageClassification.ts`，供 `Sub2ApiAdapter`、`checkinService.ts` 与 `failureReasonService.ts` 共用。

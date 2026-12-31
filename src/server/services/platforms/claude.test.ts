@@ -5,6 +5,10 @@ import { ClaudeAdapter } from './claude.js';
 
 vi.mock('../siteProxy.js', () => ({
   withSiteProxyRequestInit: (_url: string, options: unknown) => options,
+  resolveEffectiveSiteProxyUrl: async () => null,
+  isHttpSiteProxyUrl: () => false,
+  normalizeSiteProxyUrl: (input: unknown) => (typeof input === 'string' && input.trim() ? input.trim() : null),
+  withExplicitProxyRequestInit: (_proxyUrl: unknown, options?: Record<string, unknown>) => options ?? {},
 }));
 
 describe('ClaudeAdapter', () => {

@@ -69,7 +69,7 @@
 
 1. 在「凭证模式」里选择 Session 模式，分别粘贴 F12 界面中的 `auth_token`、`refresh_token`、`token_expires_at` 字段进行验证，无需配置用户 ID
 2. 不要使用账号密码登录，Metapi 不支持代替 Sub2API 做登录
-3. Sub2API 原版不包含签到接口，但社区常见二开版本支持原生签到端点（`/api/v1/user/checkin`、`/api/v1/check-in`、`/api/v1/user/daily-checkin/claim`、`/api/v1/checkin`）或同域自定义菜单签到插件（`/checkin/`、`/perks/`、`/claim/`）。Metapi 会按需自动探测并在配置了 `refresh_token` 时自动续期执行签到；未开启签到或开启了 Turnstile 人机校验的站点会自动优雅跳过（`skipped`）。如果你只关心代理调用，也可以直接改用 API Key 模式
+3. Sub2API 原版不包含签到接口，但社区常见二开版本支持原生签到端点（`/api/v1/user/checkin`、`/api/v1/check-in`、`/api/v1/user/daily-checkin/claim`、`/api/v1/checkin`）或同域自定义菜单签到插件（`/checkin/`、`/perks/`、`/claim/`）。Metapi 会按需自动探测并在配置了 `refresh_token` 时自动续期执行签到；未开启签到的站点会自动跳过（`skipped`）。对于开启 Turnstile 人机校验的站点，默认自动跳过（`skipped`）；若管理员在「设置 → 人机验证求解器（云验）」显式启用并配置 Token，则会自动提取同站 `turnstile_site_key`（或限长静态页面提取）求解并仅重试一次，若失败或缺少 sitekey 仍安全降级为 `skipped`。如果你只关心代理调用，也可以直接改用 API Key 模式
 4. 若 `GET /v1/models` 为空，先确认该账号下已有可用用户 API Key，Metapi 会再尝试用它发现模型
 
 详细操作说明见 [上游接入](/upstream-integration)。
@@ -154,6 +154,20 @@ docker compose up -d
 - **通道处于冷却期**：近期该通道请求失败，系统自动冷却（默认 10 分钟）
 - **上游模型下线**：上游站点已移除该模型
 - **余额不足**：对应账号余额已耗尽
+
+### Q: 遇到 Cloudflare 盾或 Turnstile 人机验证怎么办？
+
+**A:** Metapi 默认保持保守策略：控制面遇全页 Cloudflare 盾会走 `shieldBlocked` / `challengeBlocked` 诊断，Sub2API 签到遇 Turnstile 会标记为 `skipped`（`manual_turnstile_required`）。如需自动处理，可在 **设置 → 人机验证求解器（云验）** 中显式开启、填写云验 API Token（保存后与当前 Base URL 绑定）：
+
+1. 预留阿里云系 `acw_sc_v2` / `cdn_sec_tc` 仍由本地纯数据解析免费处理；全页 Cloudflare `cf_clearance` 与 Sub2API Turnstile 才会调用云验。
+2. **必须为目标站点配置 HTTP/HTTPS 代理**（不支持 SOCKS5）才能求解 `cf_clearance`，因为 cookie 与出口 IP、`User-Agent` 绑定；直连或 SOCKS 代理会跳过以避免无效消费。
+3. 仅在「设置」中配置 `captchaSolverUseSystemProxy` 才能控制 Metapi 访问云验 API 本身是否走系统代理，该传输代理凭据不会写入求解请求体。
+4. **凭据与地址安全**。更换服务地址时需重填或清空 Token，并重新确认认证代理共享授权。地址不能带用户名、密码、查询参数或片段。生产环境要求 HTTPS，回环 HTTP 测试需显式设置 `CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP=true`。导入备份不会自动开启服务或共享授权。地址变化会清空凭据、关闭服务并撤销共享授权。恢复出厂设置时重新读取环境变量。
+5. **第三方数据共享**：启用后会向配置的求解器发送去除 userinfo、查询参数与片段的 URL、sitekey（及显式提供的 action/cdata）、超时、任务 ID 以及目标站点 HTTP(S) 代理地址；绝不会发送账号会话 Cookie/Token、Authorization 头、密码、请求/响应正文或无关业务数据。若目标 HTTP(S) 代理包含用户名/密码，默认拒绝共享并跳过求解，必须在设置页显式开启「允许共享认证代理」才生效。
+6. **熔断区分**：仅 `402 ERROR_ZERO_BALANCE` 与因每日额度触发的 `429 ERROR_DAILY_LIMIT` 会打开 10 分钟进程内熔断；普通 `429 ERROR_RATE_LIMIT`、并发上限和 `503` 不触发 10 分钟熔断。保存求解器设置或使用当前绑定的凭据成功查询余额后重置熔断。
+7. **超时与费用**：按业务任务计（单任务最多 1 次求解提交；签到/登录 240 秒、验证/健康 10 秒、定价/用量补查 8 秒）。剩余截止时间不足配置的求解超时时间、任务取消或预算耗尽时会在提交前跳过。本地超时/取消只保证停止轮询与缓存、不再新增提交，已提交给云验的任务仍可能被其处理或计费，因此不做绝对零费用承诺。
+8. **数据面隔离**：不介入 `proxy-core` 的流式与非流式模型转发，也不介入完成流程的内联计费与用量补查（两部分各 8 秒有界超时，不调用求解器；最坏约 16 秒有界网络等待，不代表完全零延迟）。
+9. **失败语义**：真正的 Turnstile/人工验证或站点不支持签到才降级为 `skipped`；普通 403、上游 5xx、网络超时、令牌失效，以及 Cloudflare Tunnel / Error 1033 仍为 `failed`（隧道故障归入独立网络分类，不会被误判为人工验证或 `shieldBlocked`）。
 
 ### Q: 请求延迟很高
 

@@ -18,6 +18,10 @@ vi.mock('undici', () => ({
 
 vi.mock('./siteProxy.js', () => ({
   withSiteProxyRequestInit: (...args: unknown[]) => withSiteProxyRequestInitMock(...args),
+  resolveEffectiveSiteProxyUrl: async () => null,
+  isHttpSiteProxyUrl: () => false,
+  normalizeSiteProxyUrl: (input: unknown) => (typeof input === 'string' && input.trim() ? input.trim() : null),
+  withExplicitProxyRequestInit: (_proxyUrl: unknown, options?: Record<string, unknown>) => options ?? {},
 }));
 
 import { fetchModelPricingCatalog } from './modelPricingService.js';

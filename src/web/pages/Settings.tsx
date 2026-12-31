@@ -20,6 +20,7 @@ import {
 } from './settings/payloadRulesVisual.js';
 import { PAYLOAD_RULE_PROTOCOL_OPTIONS } from './settings/payloadRuleProtocolOptions.js';
 import UpdateCenterSection from './settings/UpdateCenterSection.js';
+import CaptchaSolverSection from './settings/CaptchaSolverSection.js';
 import {
   applyRoutingProfilePreset,
   resolveRoutingProfilePreset,
@@ -81,6 +82,13 @@ type RuntimeSettings = {
   systemProxyUrl: string;
   proxyErrorKeywords: string[];
   proxyEmptyContentFailEnabled: boolean;
+  captchaSolverEnabled: boolean;
+  captchaSolverBaseUrl: string;
+  captchaSolverApiTokenMasked: string;
+  captchaSolverTokenBoundBaseUrl: string;
+  captchaSolverTimeoutSec: number;
+  captchaSolverUseSystemProxy: boolean;
+  captchaSolverAllowAuthenticatedProxy: boolean;
   proxyTokenMasked?: string;
   adminIpAllowlist?: string[];
   currentAdminIp?: string;
@@ -363,6 +371,13 @@ export default function Settings() {
     systemProxyUrl: '',
     proxyErrorKeywords: [],
     proxyEmptyContentFailEnabled: false,
+    captchaSolverEnabled: false,
+    captchaSolverBaseUrl: 'https://cloudflare.pigeonw.com',
+    captchaSolverApiTokenMasked: '',
+    captchaSolverTokenBoundBaseUrl: '',
+    captchaSolverTimeoutSec: 60,
+    captchaSolverUseSystemProxy: false,
+    captchaSolverAllowAuthenticatedProxy: false,
   });
   const [proxyTokenSuffix, setProxyTokenSuffix] = useState('');
   const [proxyErrorKeywordsText, setProxyErrorKeywordsText] = useState('');
@@ -701,6 +716,21 @@ export default function Settings() {
           ? runtimeInfo.proxyErrorKeywords.filter((item: unknown) => typeof item === 'string')
           : [],
         proxyEmptyContentFailEnabled: !!runtimeInfo.proxyEmptyContentFailEnabled,
+        captchaSolverEnabled: !!runtimeInfo.captchaSolverEnabled,
+        captchaSolverBaseUrl: typeof runtimeInfo.captchaSolverBaseUrl === 'string' && runtimeInfo.captchaSolverBaseUrl
+          ? runtimeInfo.captchaSolverBaseUrl
+          : 'https://cloudflare.pigeonw.com',
+        captchaSolverApiTokenMasked: typeof runtimeInfo.captchaSolverApiTokenMasked === 'string'
+          ? runtimeInfo.captchaSolverApiTokenMasked
+          : '',
+        captchaSolverTokenBoundBaseUrl: typeof runtimeInfo.captchaSolverTokenBoundBaseUrl === 'string'
+          ? runtimeInfo.captchaSolverTokenBoundBaseUrl
+          : '',
+        captchaSolverTimeoutSec: Number(runtimeInfo.captchaSolverTimeoutSec) >= 10
+          ? Math.min(180, Math.trunc(Number(runtimeInfo.captchaSolverTimeoutSec)))
+          : 60,
+        captchaSolverUseSystemProxy: !!runtimeInfo.captchaSolverUseSystemProxy,
+        captchaSolverAllowAuthenticatedProxy: !!runtimeInfo.captchaSolverAllowAuthenticatedProxy,
         proxyTokenMasked: runtimeInfo.proxyTokenMasked || '',
         adminIpAllowlist: Array.isArray(runtimeInfo.adminIpAllowlist)
           ? runtimeInfo.adminIpAllowlist.filter((item: unknown) => typeof item === 'string')
@@ -1493,6 +1523,17 @@ export default function Settings() {
             </div>
           )}
         </div>
+
+        <CaptchaSolverSection
+          enabled={runtime.captchaSolverEnabled}
+          baseUrl={runtime.captchaSolverBaseUrl}
+          apiTokenMasked={runtime.captchaSolverApiTokenMasked}
+          tokenBoundBaseUrl={runtime.captchaSolverTokenBoundBaseUrl}
+          timeoutSec={runtime.captchaSolverTimeoutSec}
+          useSystemProxy={runtime.captchaSolverUseSystemProxy}
+          allowAuthenticatedProxy={runtime.captchaSolverAllowAuthenticatedProxy}
+          onSaved={(next) => setRuntime((prev) => ({ ...prev, ...next }))}
+        />
 
         <div className="card animate-slide-up stagger-4" style={{ padding: 20 }}>
           <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 8 }}>代理失败判定</div>

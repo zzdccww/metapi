@@ -648,14 +648,15 @@ describe('NewApiAdapter', () => {
     ).toBe(true);
   });
 
-  it('uses session cookie as access credential when login success has no token payload', async () => {
+  it('uses only the persistent session cookie as access credential when login success has no token payload', async () => {
     const adapter = new NewApiAdapter();
     const result = await adapter.login(baseUrl, COOKIE_ONLY_LOGIN_USERNAME, COOKIE_ONLY_LOGIN_PASSWORD);
 
     expect(result.success).toBe(true);
     expect(result.accessToken || '').toContain(`session=${COOKIE_ONLY_LOGIN_SESSION}`);
-    expect(result.accessToken || '').toContain(`acw_sc__v2=${ANYROUTER_CHALLENGE_ACW}`);
-    expect(result.accessToken || '').toContain(`cdn_sec_tc=${SHIELD_LOGIN_COOKIE}`);
+    // Ephemeral anti-bot cookies must never leak into persistent account credentials.
+    expect(result.accessToken || '').not.toContain(`acw_sc__v2=`);
+    expect(result.accessToken || '').not.toContain('cdn_sec_tc=');
   });
 
   it('detects cookie session values as session cookies for anyrouter-like deployments', async () => {

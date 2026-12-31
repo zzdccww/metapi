@@ -2,6 +2,7 @@ import 'dotenv/config';
 import type { FastifyServerOptions } from 'fastify';
 import { isIP } from 'node:net';
 import { DEFAULT_ADMIN_TOKEN } from './shared/adminCredentials.js';
+import { DEFAULT_CAPTCHA_SOLVER_BASE_URL, parseCaptchaSolverBaseUrl } from './shared/captchaSolverSettings.js';
 import { normalizePayloadRulesConfig } from './services/payloadRules.js';
 
 const DEFAULT_REQUEST_BODY_LIMIT = 20 * 1024 * 1024;
@@ -94,6 +95,14 @@ function parseTrustedProxyIps(value: string | undefined): string[] {
 
 export function buildConfig(env: NodeJS.ProcessEnv) {
   const dataDir = env.DATA_DIR || './data';
+  const nodeEnv = env.NODE_ENV || 'development';
+  const captchaSolverAllowInsecureHttp = parseBoolean(env.CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP, false);
+  const solverUrl = parseCaptchaSolverBaseUrl(
+    env.CAPTCHA_SOLVER_BASE_URL?.trim() || DEFAULT_CAPTCHA_SOLVER_BASE_URL,
+    { nodeEnv, captchaSolverAllowInsecureHttp },
+  );
+  const captchaSolverBaseUrl = solverUrl.ok ? solverUrl.value : DEFAULT_CAPTCHA_SOLVER_BASE_URL;
+  const captchaSolverApiToken = solverUrl.ok ? parseOptionalSecret(env.CAPTCHA_SOLVER_API_TOKEN) : '';
   const proxySiteConcurrencyLeaseTtlMs = parseIntegerInRange(
     env.PROXY_SITE_CONCURRENCY_LEASE_TTL_MS,
     90_000,
@@ -109,7 +118,7 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
 
   return {
     authToken: env.AUTH_TOKEN ?? DEFAULT_ADMIN_TOKEN,
-    nodeEnv: env.NODE_ENV || 'development',
+    nodeEnv,
     isDesktop: env.METAPI_DESKTOP === '1',
     trustedProxyIps: parseTrustedProxyIps(env.TRUSTED_PROXY_IPS),
     proxyToken: env.PROXY_TOKEN || 'change-me-proxy-sk-token',
@@ -147,6 +156,14 @@ export function buildConfig(env: NodeJS.ProcessEnv) {
     telegramChatId: env.TELEGRAM_CHAT_ID || '',
     telegramUseSystemProxy: parseBoolean(env.TELEGRAM_USE_SYSTEM_PROXY, false),
     telegramMessageThreadId: (env.TELEGRAM_MESSAGE_THREAD_ID || '').trim(),
+    captchaSolverEnabled: solverUrl.ok && parseBoolean(env.CAPTCHA_SOLVER_ENABLED, false),
+    captchaSolverBaseUrl,
+    captchaSolverApiToken,
+    captchaSolverTokenBoundBaseUrl: captchaSolverApiToken ? captchaSolverBaseUrl : '',
+    captchaSolverTimeoutSec: Math.min(180, Math.max(10, Math.trunc(parseNumber(env.CAPTCHA_SOLVER_TIMEOUT_SEC, 60)))),
+    captchaSolverUseSystemProxy: parseBoolean(env.CAPTCHA_SOLVER_USE_SYSTEM_PROXY, false),
+    captchaSolverAllowAuthenticatedProxy: solverUrl.ok && parseBoolean(env.CAPTCHA_SOLVER_ALLOW_AUTHENTICATED_PROXY, false),
+    captchaSolverAllowInsecureHttp,
     smtpEnabled: parseBoolean(env.SMTP_ENABLED, false),
     smtpHost: env.SMTP_HOST || '',
     smtpPort: parseInt(env.SMTP_PORT || '587'),

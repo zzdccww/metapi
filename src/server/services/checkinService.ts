@@ -28,6 +28,10 @@ import {
   isSub2ApiPlatform,
 } from './sub2apiManagedAuth.js';
 import { refreshSub2ApiManagedSessionSingleflight } from './sub2apiRefreshSingleflight.js';
+import {
+  DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+  runWithControlPlaneDeadline,
+} from './controlPlaneDeadline.js';
 
 type CheckinExecutionStatus = 'success' | 'failed' | 'skipped';
 
@@ -149,57 +153,75 @@ export async function checkinAccount(accountId: number, options?: { skipEvent?: 
   let activeAccessToken = account.accessToken;
   const checkinStartedAt = Date.now();
 
-  if (isSub2ApiPlatform(site.platform)) {
-    const managedAuth = getSub2ApiAuthFromExtraConfig(activeExtraConfig);
-    if (managedAuth?.refreshToken && isManagedSub2ApiTokenDue(managedAuth.tokenExpiresAt)) {
-      try {
-        const refreshed = await refreshSub2ApiManagedSessionSingleflight({
-          account,
-          site,
-          currentAccessToken: activeAccessToken,
-          currentExtraConfig: activeExtraConfig,
-        });
-        activeAccessToken = refreshed.accessToken;
-        activeExtraConfig = refreshed.extraConfig;
-      } catch {}
+  const executeCheckinBusinessTask = async (): Promise<{ success: boolean; message: string; reward?: string }> => {
+    if (isSub2ApiPlatform(site.platform)) {
+      const managedAuth = getSub2ApiAuthFromExtraConfig(activeExtraConfig);
+      if (managedAuth?.refreshToken && isManagedSub2ApiTokenDue(managedAuth.tokenExpiresAt)) {
+        try {
+          const refreshed = await refreshSub2ApiManagedSessionSingleflight({
+            account,
+            site,
+            currentAccessToken: activeAccessToken,
+            currentExtraConfig: activeExtraConfig,
+          });
+          activeAccessToken = refreshed.accessToken;
+          activeExtraConfig = refreshed.extraConfig;
+        } catch {}
+      }
     }
-  }
 
-  const runCheckin = () => withAccountProxyOverride(accountProxyUrl,
-    () => adapter.checkin(site.url, activeAccessToken, activePlatformUserId));
+    const runCheckin = () => withAccountProxyOverride(accountProxyUrl,
+      () => adapter.checkin(site.url, activeAccessToken, activePlatformUserId));
 
-  let result = await runCheckin();
+    let currentResult = await runCheckin();
 
-  if (!result.success && shouldAttemptAutoRelogin(result.message)) {
-    const canTryManagedSub2ApiRefresh =
-      isSub2ApiPlatform(site.platform)
-      && !!getSub2ApiAuthFromExtraConfig(activeExtraConfig)?.refreshToken;
+    if (!currentResult.success && shouldAttemptAutoRelogin(currentResult.message)) {
+      const canTryManagedSub2ApiRefresh =
+        isSub2ApiPlatform(site.platform)
+        && !!getSub2ApiAuthFromExtraConfig(activeExtraConfig)?.refreshToken;
 
-    if (canTryManagedSub2ApiRefresh) {
-      try {
-        const refreshed = await refreshSub2ApiManagedSessionSingleflight({
-          account,
-          site,
-          currentAccessToken: activeAccessToken,
-          currentExtraConfig: activeExtraConfig,
-        });
-        activeAccessToken = refreshed.accessToken;
-        activeExtraConfig = refreshed.extraConfig;
-        result = await runCheckin();
-      } catch (refreshErr: any) {
-        if (refreshErr?.message) {
-          result = { success: false, message: refreshErr.message };
+      if (canTryManagedSub2ApiRefresh) {
+        try {
+          const refreshed = await refreshSub2ApiManagedSessionSingleflight({
+            account,
+            site,
+            currentAccessToken: activeAccessToken,
+            currentExtraConfig: activeExtraConfig,
+          });
+          activeAccessToken = refreshed.accessToken;
+          activeExtraConfig = refreshed.extraConfig;
+          currentResult = await runCheckin();
+        } catch (refreshErr: any) {
+          if (refreshErr?.message) {
+            currentResult = { success: false, message: refreshErr.message };
+          }
+        }
+      } else {
+        const refreshed = await autoReloginAccount(account, site);
+        if (refreshed) {
+          activeAccessToken = refreshed.accessToken;
+          activePlatformUserId = refreshed.platformUserId;
+          activeExtraConfig = refreshed.extraConfig;
+          currentResult = await runCheckin();
         }
       }
-    } else {
-      const refreshed = await autoReloginAccount(account, site);
-      if (refreshed) {
-        activeAccessToken = refreshed.accessToken;
-        activePlatformUserId = refreshed.platformUserId;
-        activeExtraConfig = refreshed.extraConfig;
-        result = await runCheckin();
-      }
     }
+
+    return currentResult;
+  };
+
+  let result: { success: boolean; message: string; reward?: string };
+  try {
+    result = await runWithControlPlaneDeadline(
+      {
+        timeoutMs: DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+        maxSolverSubmits: 1,
+        timeoutMessage: 'Check-in task timed out',
+      },
+      executeCheckinBusinessTask,
+    );
+  } catch (err: any) {
+    result = { success: false, message: err?.message || 'Check-in task timed out' };
   }
 
   const isCloudflare = isCloudflareChallenge(result.message);

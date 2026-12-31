@@ -23,13 +23,26 @@ interaction was required.
   `src/server/services/platforms/newApiShield.ts` owns challenge solving. It is
   the single implementation; `NewApiAdapter.solveAcwScV2` delegates to it and
   must not re-implement parsing.
-- `parseChallengeArg1`, `parseChallengeMapping`, `parseChallengeXorSeed` and
-  `decodeChallengeTableEntry` are private to that module. Do not export them or
-  copy them into an adapter.
-- `fetchJsonWithShieldCookieRetry(url, options)` owns the shared shield cookie
-  retry loop: challenge detection, `Set-Cookie` merging, and the bounded retry
-  count. `NewApiAdapter.fetchJsonRawWithCookie` keeps its adapter-local
-  equivalent loop; both must delegate solving to `solveNewApiAcwScV2`.
+- `parseChallengeArg1`, `parseChallengeMapping`, `parseChallengeStringTable`,
+  `parseChallengeXorSeed` and `decodeChallengeTableEntry` are private to that
+  module. Do not export them or copy them into an adapter.
+- `fetchJsonWithShieldCookieRetry(url, options, shieldOptions?)` owns the shared
+  shield cookie retry loop: challenge detection, `Set-Cookie` merging, replay
+  policy, and the bounded retry count. It delegates the actual multi-shield loop
+  to `src/server/services/controlPlaneShield.ts`, which tries
+  `solveNewApiAcwScV2` first and then opt-in Cloudflare `cf_clearance` solving
+  (see [human-verification-solver.md](./human-verification-solver.md)).
+  `NewApiAdapter.fetchJsonRawWithCookie` delegates to the same shared helper.
+- `controlPlaneShield.ts` always reads response bodies through
+  `readResponseTextBoundedWithMeta()` with a default 10 MiB cap
+  (`DEFAULT_CONTROL_PLANE_MAX_RESPONSE_BYTES`), cancels the stream at the limit,
+  and reports `responseTruncated: true`. This response-read bound is separate
+  from detection/parse scan bounds.
+- Any new Turnstile sitekey or Cloudflare challenge detection over upstream
+  HTML must limit scanned length (e.g. 256 KB for sitekey extraction, 64 KB for
+  challenge detection) and use linear scans without quadratic regexes or script
+  execution. `extractTurnstileSiteKeyFromHtml` in `captchaSolverService.ts` and
+  `isCloudflareChallengeResponse` in `controlPlaneShield.ts` enforce these caps.
 
 ## Parsing Contracts
 
@@ -51,15 +64,21 @@ present) that cannot produce a unique seed emits exactly one `console.warn` so
 the degradation is visible; that warning must not include response content. An
 unrecognized page returns `null` silently.
 
-Treat regex cost over a body as attacker-chosen. Both the string-table pattern
-and the mapping pattern in `newApiShield.ts` are quadratic when a body repeats an
-unterminated array opener: measured on Node 25, a real 4.3 KB challenge page
-matches in 0.01 ms, while crafted input costs 0.35 s (table) plus 0.44 s
-(mapping) at 64 KB and 65 s plus 107 s at 1 MB, blocking the event loop for the
-whole process. **This is a known open risk, not a solved one.** A size bound was
-written and then withdrawn to hold strict parity with upstream v1.3.1, so no
-limit currently exists. When you add a new scan over an upstream body, prefer a
-pattern that cannot degrade this way, and do not assume a bound is in place.
+Treat regex cost and read size over a body as attacker-chosen. Historically
+both the string-table pattern and the mapping pattern in `newApiShield.ts` were
+quadratic when a body repeated an unterminated array opener (measured on Node
+25: 64 KB cost 0.35 s + 0.44 s and 1 MB cost 65 s + 107 s, blocking the event
+loop). That historical quadratic risk is now **fixed for those parsers**: both
+were replaced with linear scanners (`parseChallengeStringTable`,
+`parseChallengeMapping`) and `newApiShield.test.ts` includes an adversarial
+repeated-openers test that completes in linear time without backtracking stalls.
+Do not reintroduce regexes with nested/overlapping quantifiers over upstream
+bodies. Response read limits and scan limits are separate: `controlPlaneShield`
+bounds body reads (default 10 MiB, `responseTruncated: true`), challenge
+detection scans the first 64 KB, and Turnstile sitekey extraction scans at most
+256 KB. Direct upstream `.text()` reads outside `controlPlaneShield` are not
+globally capped by that mechanism and must follow their own bounded-read
+contracts.
 
 Keep protocol handling honest. Do not widen a parser to accept shapes you have
 not seen in a real page, and do not treat a successful parse as proof the
@@ -73,6 +92,8 @@ upstream is benign.
 | Script injected anywhere in the page | Never evaluated; no global side effect |
 | `arg1` or mapping absent | `null`, no further parsing |
 | String table empty or seed ambiguous | `null` plus one warning, no retry |
+| Repeated unterminated array openers (adversarial) | Linear-time scan, fail closed (`null`), no event-loop stall |
+| Shield response body exceeds `maxResponseBytes` | Cancel the stream, set `responseTruncated: true` and `ok: false`. Do not parse a prefix as JSON or authorize replay. |
 | Valid JSON body | Returned to the caller unchanged |
 
 ## Good, Base, and Bad Cases
@@ -84,9 +105,10 @@ upstream is benign.
   evidence: inside a `node:vm` context it only writes to the sandbox global.
 - Bad: passing the page to `runInContext` with a context containing any host
   function. The sandbox boundary does not exist and the process is lost.
-- Bad, and currently possible: a multi-megabyte body of repeated array openers.
-  It is parsed as data and cannot execute, but it occupies the event loop for
-  minutes. See the open risk noted above.
+- Bad: adding a new upstream scan with quadratic regexes or unbounded response
+  reads. The historical `newApiShield.ts` quadratic parsers are fixed and
+  regression-tested, but new code must remain linear/bounded; direct reads
+  outside `controlPlaneShield` still need their own caps.
 
 ## Required Tests
 
@@ -94,7 +116,10 @@ A change to challenge parsing needs a test that proves data-only handling, not
 just the happy path. See `src/server/services/platforms/newApiShield.test.ts`:
 it mocks `node:vm` to record `createContext` / `runInContext` calls and asserts
 the log stays empty, injects a host-realm escape marker to prove no evaluation,
-and asserts the warning count on the fail-closed seed paths.
+asserts the warning count on the fail-closed seed paths, and includes an
+adversarial repeated-openers linear-time regression. `controlPlaneShield.test.ts`
+covers bounded response read truncation (`responseTruncated`), challenge
+detection excluding tunnel errors, and ephemeral cookie stripping.
 
 Verify a new test fails against the old implementation before trusting it. When
 this spec was written, reverting the two sources failed every test in the file,
@@ -105,7 +130,8 @@ only to the sandbox global, so a test using it would have passed against the
 vulnerable build and proved nothing.
 
 Run `npm run typecheck:server`, the focused adapter suites
-(`newApiShield.test.ts`, `newApi.test.ts`,
+(`newApiShield.test.ts`, `newApi.test.ts`, `controlPlaneShield.test.ts`,
+`captchaSolverService.test.ts`,
 `modelPricingService.anyrouter.test.ts`), `scripts/dev/repo-drift-check.test.ts`
 and `npm run repo:drift-check` after touching this boundary. When the fix is a
 security repair, also confirm the built artifact carries it: `dist/` is rebuilt

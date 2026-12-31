@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { fetchMock, fetchJsonWithShieldCookieRetryMock } = vi.hoisted(() => ({
+const { fetchMock, fetchJsonWithShieldCookieRetryMock, buildCookieCandidatesMock } = vi.hoisted(() => ({
   fetchMock: vi.fn(),
   fetchJsonWithShieldCookieRetryMock: vi.fn(),
+  buildCookieCandidatesMock: vi.fn(),
 }));
 
 vi.mock('undici', () => ({
@@ -10,7 +11,7 @@ vi.mock('undici', () => ({
 }));
 
 vi.mock('./platforms/newApiShield.js', () => ({
-  buildNewApiCookieCandidates: () => [],
+  buildNewApiCookieCandidates: (...args: unknown[]) => buildCookieCandidatesMock(...args),
   fetchJsonWithShieldCookieRetry: (...args: unknown[]) => fetchJsonWithShieldCookieRetryMock(...args),
 }));
 
@@ -28,6 +29,8 @@ describe('proxyUsageFallbackService sub2api', () => {
   beforeEach(() => {
     fetchMock.mockReset();
     fetchJsonWithShieldCookieRetryMock.mockReset();
+    buildCookieCandidatesMock.mockReset();
+    buildCookieCandidatesMock.mockReturnValue([]);
     fetchJsonWithShieldCookieRetryMock.mockResolvedValue({ data: null });
   });
 
@@ -226,5 +229,40 @@ describe('proxyUsageFallbackService sub2api', () => {
     });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(fetchJsonWithShieldCookieRetryMock).not.toHaveBeenCalled();
+  });
+
+  it('disables the cloudflare solver on data-plane usage fallback shield cookie retries', async () => {
+    buildCookieCandidatesMock.mockReturnValue(['session=usage-cookie']);
+    fetchJsonWithShieldCookieRetryMock.mockResolvedValue({ data: null });
+    fetchMock.mockResolvedValue(new Response('', { status: 200 }));
+
+    const now = Date.now();
+    await resolveProxyUsageWithSelfLogFallback({
+      site: {
+        url: 'https://anyrouter.example.com',
+        platform: 'anyrouter',
+      },
+      account: {
+        accessToken: 'session=usage-cookie',
+      },
+      modelName: 'gpt-5.4',
+      requestStartedAtMs: now - 30_000,
+      requestEndedAtMs: now,
+      localLatencyMs: 12_000,
+      usage: {
+        promptTokens: 10,
+        completionTokens: 5,
+        totalTokens: 15,
+      },
+    });
+
+    expect(buildCookieCandidatesMock).toHaveBeenCalledWith('session=usage-cookie');
+    expect(fetchJsonWithShieldCookieRetryMock).toHaveBeenCalledTimes(1);
+    const call = fetchJsonWithShieldCookieRetryMock.mock.calls[0] as unknown[];
+    expect(call[1]).toEqual(expect.objectContaining({
+      method: 'GET',
+      signal: expect.any(AbortSignal),
+    }));
+    expect(call[2]).toEqual({ allowCloudflareSolver: false });
   });
 });

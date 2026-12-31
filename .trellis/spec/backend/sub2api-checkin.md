@@ -28,8 +28,14 @@ probe evidence and rationale in
     paths to plugin POST endpoints.
   - `discoverPluginCheckinEndpoints(baseUrl, baseOrigin)` queries
     `GET /api/v1/settings/public` and filters `custom_menu_items`.
-  - `requestCheckinEndpoint(url, accessToken)` issues proxied POST requests via
-    `withSiteProxyRequestInit`.
+  - `requestCheckinEndpoint(url, accessToken, options?)` issues proxied POST
+    requests via `fetchWithControlPlaneShieldRetry` with a 15s per-attempt
+    timeout and explicit `allowChallengeReplay: true` (daily check-in is
+    business-idempotent and edge challenges reject before reaching origin).
+    Non-check-in side-effecting POSTs elsewhere must not opt in by default.
+  - `Sub2ApiAdapter.checkin()` runs inside `runWithControlPlaneDeadline` (240s,
+    `maxSolverSubmits: 1`) so proactive refresh, native/plugin probing, Turnstile
+    solve, and 401 retry share one task deadline and one solver submit budget.
   - `evaluateCheckinResponse(endpoint, res)` owns short-circuit decisions and
     dual-format JSON (`{ code, message, data }` envelope and direct JSON)
     normalization.
@@ -111,9 +117,21 @@ If no native or declared plugin endpoint responds, return
 - Enforce same-origin and non-admin checks on `custom_menu_items` so hostile or
   third-party menu entries (e.g., external shop links observed on live sites)
   cannot exfiltrate the account's `Authorization: Bearer` token.
-- Never attempt to solve or bypass Cloudflare Turnstile or any CAPTCHA. Sites
-  requiring Turnstile must degrade cleanly to `skipped`
-  (`manual_turnstile_required`).
+- Never attempt to solve or bypass Cloudflare Turnstile or any CAPTCHA when
+  the opt-in human verification solver is disabled, unconfigured, or fails.
+  Sites requiring Turnstile must degrade cleanly to `skipped`
+  (`manual_turnstile_required`). When an administrator explicitly enables and
+  configures the human verification solver (see
+  [human-verification-solver.md](./human-verification-solver.md)),
+  `Sub2ApiAdapter.checkin()` may resolve the sitekey via pure-data inspection
+  of `/api/v1/settings/public` or a bounded static page scan (256 KiB through
+  `controlPlaneShield`, no script execution), solve Turnstile at most once per
+  check-in business task (shared solver budget), and perform one retry against
+  the triggering endpoint with `{ turnstile_token }`. Any solver failure,
+  missing/invalid sitekey, unauthorized authenticated proxy, exhausted budget, or
+  deadline-insufficient guard degrades to `skipped` (`manual_turnstile_required`)
+  without extra retries. Ephemeral solver cookies/clearance must never be
+  persisted into account credentials or backups.
 
 ## Managed JWT Refresh and Reward Invariant
 
@@ -146,15 +164,20 @@ never embed bare numbers when `reward` is absent**:
 
 ## Classification and Degradation Matrix
 
-| Upstream condition | `Sub2ApiAdapter.checkin()` result | `checkinService` status | `failureReasonService` code |
-| --- | --- | --- | --- |
-| Reward granted | `{ success: true, message, reward }` | `success` | `unknown_error` (`status: 'success'` -> `执行成功`) |
-| Capped / zero reward | `{ success: true, message: '签到成功（已达额度上限）' }` | `success` | `unknown_error` (`status: 'success'` -> `执行成功`) |
-| Already checked in / claimed / `409` | `success: true` or `false` with recognized phrase | `success` (refreshes balance; does not alert) | `already_checked_in` |
-| No endpoint / `CHECKIN_DISABLED` | `{ success: false, message }` matching unsupported | `skipped` (health `degraded`, no failure alert) | `checkin_not_supported` |
-| `TURNSTILE*` / manual challenge | `{ success: false, message }` matching Turnstile | `skipped` (health `degraded`, no failure alert) | `manual_turnstile_required` |
-| `401` with valid `refresh_token` | `HTTP 401: ...` -> singleflight refresh + 1 retry | Result of retry | `token_expired` (if retry fails) |
-| `403` / `>= 500` / network error | `{ success: false, message }` | `failed` (alerts normally) | `upstream_error` / `network_timeout` / `unknown_error` |
+| Upstream condition | `Sub2ApiAdapter.checkin()` result | `checkinService` status | Health / alerts | `failureReasonService` code |
+| --- | --- | --- | --- | --- |
+| Reward granted | `{ success: true, message, reward }` | `success` | `healthy`; info event; no failure alert | `unknown_error` (`status: 'success'` -> `执行成功`) |
+| Capped / zero reward | `{ success: true, message: '签到成功（已达额度上限）' }` | `success` | `healthy`; info event; no failure alert | `unknown_error` (`status: 'success'` -> `执行成功`) |
+| Already checked in / claimed / `409` | `success: true` or `false` with recognized phrase | `success` (refreshes balance; does not alert; interval mode does not advance `lastCheckinAt`) | `healthy` (reason 今日已签到) | `already_checked_in` |
+| No endpoint / `CHECKIN_DISABLED` / 404/405 | `{ success: false, message }` matching unsupported | `skipped` | `degraded`; info event; no failure alert | `checkin_not_supported` |
+| `TURNSTILE*` / manual challenge (solver disabled/unconfigured/misinbound or failed) | `{ success: false, message }` matching Turnstile | `skipped` (message normalized to `站点开启了 Turnstile 校验，需要人工签到`) | `degraded`; info event; no failure alert | `manual_turnstile_required` |
+| `TURNSTILE*` / manual challenge (solver enabled, sitekey found & solved) | Single retry on same endpoint with `{ turnstile_token }` | Result of retry (`success`, or degraded `skipped` if retry still requires Turnstile) | Per resulting status; retry failure degrades without extra retry | Resulting status / `manual_turnstile_required` |
+| Cloudflare full-page challenge blocked | Challenge failure message | `failed` | `unhealthy`; warning `Cloudflare challenge` + error `checkin failed` | `cloudflare_challenge` |
+| Cloudflare Tunnel / Error 1033 / Argo Tunnel | Tunnel failure message (never classified as shield challenge) | `failed` | `unhealthy`; error `checkin failed` | `cloudflare_tunnel_unavailable` (network category; solver not invoked) |
+| `401` with valid `refresh_token` | `HTTP 401: ...` -> singleflight refresh + 1 retry in same task scope | Result of retry (or `failed` if refresh fails) | `unhealthy` + `reportTokenExpired` + error alert on final failure | `token_expired` (if retry fails) |
+| Plain `403` (non-challenge) | `{ success: false, message }` | `failed` | `unhealthy`; error alert | `unknown_error` unless message matches a specific category (never manual by mere 403) |
+| `>= 500` / upstream service error | `{ success: false, message }` | `failed` | `unhealthy`; error alert | `upstream_error` |
+| Network timeout / overall 240s check-in timeout | `{ success: false, message }` / `Check-in task timed out` | `failed` | `unhealthy`; error alert | `network_timeout` |
 
 ## Required Tests and Verification
 
@@ -164,7 +187,7 @@ When modifying this boundary, run:
   native endpoints, all 3 menu plugins, short-circuiting, `401`, `409`,
   Turnstile, `CHECKIN_ALREADY_CLAIMED`, capped zero-reward, cross-origin/admin
   menu exclusion, and unsupported degradation)
-- `npx vitest run src/server/services/checkinMessageClassification.test.ts src/server/services/checkinService.autoRelogin.test.ts src/server/services/failureReasonService.test.ts src/server/services/balanceService.autoRelogin.test.ts src/server/services/sub2apiRefreshSingleflight.test.ts`
+- `npx vitest run src/server/services/checkinMessageClassification.test.ts src/server/services/checkinService.autoRelogin.test.ts src/server/services/failureReasonService.test.ts src/server/services/balanceService.autoRelogin.test.ts src/server/services/sub2apiRefreshSingleflight.test.ts src/server/services/controlPlaneShield.test.ts src/server/services/captchaSolverService.test.ts src/server/services/captchaSolverDeadline.test.ts`
 - `npx vitest run scripts/dev/repo-drift-check.test.ts`
 - `npm run repo:drift-check`
 - `npm run typecheck`

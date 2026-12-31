@@ -93,4 +93,19 @@ describe('new-api shield challenge solver', () => {
     expect(solveNewApiAcwScV2(padded)).toBe(CHALLENGE_ACW);
     expect(vmCalls).toEqual([]);
   });
+
+  it('handles adversarial repeated openers in linear time without backtracking stalls', () => {
+    const arg1 = 'A'.repeat(40);
+    const mappingOpener = 'for(var m=['.repeat(24_000) + ']';
+    const mappingAttack = `<script>var arg1='${arg1}';${mappingOpener}</script>`;
+    const mappingStarted = Date.now();
+    expect(solveNewApiAcwScV2(mappingAttack)).toBeNull();
+    expect(Date.now() - mappingStarted).toBeLessThan(500);
+
+    const tableAttack = `<script>var arg1='${arg1}';for(var m=[0x1],p=L(0x115) ${'function a(){var b=['.repeat(18_000)}</script>`;
+    const tableStarted = Date.now();
+    expect(solveNewApiAcwScV2(tableAttack)).toBeNull();
+    expect(Date.now() - tableStarted).toBeLessThan(500);
+    expect(vmCalls).toEqual([]);
+  });
 });

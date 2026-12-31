@@ -85,6 +85,36 @@ describe('accounts login shield detection', () => {
     expect(body.message || '').not.toContain('Unexpected token');
   });
 
+  it('does not classify Cloudflare Tunnel origin failures as shieldBlocked login challenges', async () => {
+    loginMock.mockResolvedValueOnce({
+      success: false,
+      message: 'Cloudflare Tunnel error (Error 1033)',
+    });
+
+    const site = await db.insert(schema.sites).values({
+      name: 'AnyRouter',
+      url: 'https://anyrouter.example.com',
+      platform: 'new-api',
+    }).returning().get();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/accounts/login',
+      payload: {
+        siteId: site.id,
+        username: 'demo-user',
+        password: 'demo-password',
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { success?: boolean; shieldBlocked?: boolean; message?: string };
+    expect(body.success).toBe(false);
+    expect(body.shieldBlocked).toBe(false);
+    expect(body.message).toContain('Cloudflare Tunnel error');
+    expect(body.message || '').not.toContain('anti-bot challenge');
+  });
+
   it('rate limits repeated login attempts from the same client ip', async () => {
     loginMock.mockResolvedValue({
       success: false,

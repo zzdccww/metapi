@@ -352,78 +352,25 @@ function resolveSelfLogUserId(input: ProxyUsageFallbackInput): number | undefine
   return resolvePlatformUserId(input.account.extraConfig, input.account.username);
 }
 
-async function fetchSelfLogPayload(baseUrl: string, token: string, input: ProxyUsageFallbackInput): Promise<unknown> {
-  const controller = new AbortController();
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-    controller.abort();
-  }, SELF_LOG_FETCH_TIMEOUT_MS);
-
-  try {
-    const platform = String(input.site.platform || '').toLowerCase();
-    if (platform === 'sub2api') {
-      const query = new URLSearchParams({
-        page: '1',
-        page_size: String(SELF_LOG_PAGE_SIZE),
-        model: input.modelName,
-      });
-      const response = await fetch(`${baseUrl}/api/v1/usage?${query.toString()}`, withSiteRecordProxyRequestInit(input.site, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-        signal: controller.signal,
-      }));
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-
-      const text = await response.text();
-      if (!text.trim()) return null;
-
-      try {
-        return JSON.parse(text);
-      } catch {
-        return null;
-      }
-    }
-
-    const pageSizeParam = String(input.site.platform || '').toLowerCase() === 'anyrouter'
-      ? 'page_size'
-      : 'size';
-    const query = `p=0&page=1&${pageSizeParam}=${SELF_LOG_PAGE_SIZE}&order=-created_at`;
-    const url = `${baseUrl}/api/log/self?${query}`;
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-    };
-    if (PLATFORM_REQUIRES_USER_HEADER.has(platform)) {
-      const userId = resolveSelfLogUserId(input);
-      if (userId) {
-        headers['New-Api-User'] = String(userId);
-      }
-    }
-
-    const shouldTryShieldCookie = platform === 'anyrouter' || token.includes('=');
-    if (shouldTryShieldCookie) {
-      for (const cookie of buildNewApiCookieCandidates(token)) {
-        const result = await fetchJsonWithShieldCookieRetry(url, {
-          method: 'GET',
-          headers: {
-            ...Object.fromEntries(
-              Object.entries(headers).filter(([key]) => key.toLowerCase() !== 'authorization'),
-            ),
-            Cookie: cookie,
-          },
-          signal: controller.signal,
-        });
-        if (result.data) return result.data;
-      }
-    }
-
-    const response = await fetch(url, withSiteRecordProxyRequestInit(input.site, {
+async function fetchSelfLogPayload(
+  baseUrl: string,
+  token: string,
+  input: ProxyUsageFallbackInput,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const platform = String(input.site.platform || '').toLowerCase();
+  if (platform === 'sub2api') {
+    const query = new URLSearchParams({
+      page: '1',
+      page_size: String(SELF_LOG_PAGE_SIZE),
+      model: input.modelName,
+    });
+    const response = await fetch(`${baseUrl}/api/v1/usage?${query.toString()}`, withSiteRecordProxyRequestInit(input.site, {
       method: 'GET',
-      headers,
-      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      signal,
     }));
 
     if (!response.ok) {
@@ -438,25 +385,87 @@ async function fetchSelfLogPayload(baseUrl: string, token: string, input: ProxyU
     } catch {
       return null;
     }
-  } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-      timeoutHandle = null;
+  }
+
+  const pageSizeParam = String(input.site.platform || '').toLowerCase() === 'anyrouter'
+    ? 'page_size'
+    : 'size';
+  const query = `p=0&page=1&${pageSizeParam}=${SELF_LOG_PAGE_SIZE}&order=-created_at`;
+  const url = `${baseUrl}/api/log/self?${query}`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (PLATFORM_REQUIRES_USER_HEADER.has(platform)) {
+    const userId = resolveSelfLogUserId(input);
+    if (userId) {
+      headers['New-Api-User'] = String(userId);
     }
+  }
+
+  const shouldTryShieldCookie = platform === 'anyrouter' || token.includes('=');
+  if (shouldTryShieldCookie) {
+    for (const cookie of buildNewApiCookieCandidates(token)) {
+      if (signal.aborted) break;
+      const result = await fetchJsonWithShieldCookieRetry(url, {
+        method: 'GET',
+        headers: {
+          ...Object.fromEntries(
+            Object.entries(headers).filter(([key]) => key.toLowerCase() !== 'authorization'),
+          ),
+          Cookie: cookie,
+        },
+        signal,
+      }, {
+        // Usage fallback runs on the downstream data-plane completion path.
+        // Never invoke the third-party captcha solver here.
+        allowCloudflareSolver: false,
+      });
+      if (result.data) return result.data;
+    }
+  }
+
+  if (signal.aborted) {
+    throw new Error('usage fallback deadline exceeded');
+  }
+
+  const response = await fetch(url, withSiteRecordProxyRequestInit(input.site, {
+    method: 'GET',
+    headers,
+    signal,
+  }));
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+
+  const text = await response.text();
+  if (!text.trim()) return null;
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
   }
 }
 
 async function fetchRecentSelfLogItems(input: ProxyUsageFallbackInput): Promise<SelfLogItem[]> {
   const baseUrl = normalizeUrl(input.site.url);
   const tokens = buildTokenCandidates(input);
-  for (const token of tokens) {
-    try {
-      const payload = await fetchSelfLogPayload(baseUrl, token, input);
-      const items = extractSelfLogItems(payload);
-      if (items.length > 0) return items;
-    } catch {}
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), SELF_LOG_FETCH_TIMEOUT_MS);
+  try {
+    for (const token of tokens) {
+      if (controller.signal.aborted) break;
+      try {
+        const payload = await fetchSelfLogPayload(baseUrl, token, input, controller.signal);
+        const items = extractSelfLogItems(payload);
+        if (items.length > 0) return items;
+      } catch {}
+    }
+    return [];
+  } finally {
+    clearTimeout(timeoutHandle);
   }
-  return [];
 }
 
 export function extractSelfLogItems(payload: unknown): SelfLogItem[] {

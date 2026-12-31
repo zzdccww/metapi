@@ -1,5 +1,7 @@
 import { asc, eq } from 'drizzle-orm';
 import cron, { type ScheduledTask } from 'node-cron';
+import { config } from '../config.js';
+import { parseCaptchaSolverBaseUrl } from '../shared/captchaSolverSettings.js';
 import { db, schema } from '../db/index.js';
 import { requireInsertedRowId } from '../db/insertHelpers.js';
 import { upsertSetting } from '../db/upsertSetting.js';
@@ -239,6 +241,11 @@ const EXCLUDED_SETTING_KEYS = new Set<string>([
   'db_type',
   'db_url',
   'db_ssl',
+  // Paid captcha solver API credentials and their authorized target must not
+  // be exported in preference backups.
+  'captcha_solver_api_token',
+  'captcha_solver_token_bound_base_url',
+  'captcha_solver_allow_authenticated_proxy',
 ]);
 const BACKUP_WEBDAV_CONFIG_SETTING_KEY = 'backup_webdav_config_v1';
 const BACKUP_WEBDAV_STATE_SETTING_KEY = 'backup_webdav_state_v1';
@@ -1410,7 +1417,8 @@ async function exportPreferencesSection(): Promise<PreferencesBackupSection> {
     .map((row) => ({
       key: row.key,
       value: parseSettingValue(row.value),
-    }));
+    }))
+    .filter((row) => row.key !== 'captcha_solver_base_url' || parseCaptchaSolverBaseUrl(row.value, config).ok);
 
   return { settings };
 }
@@ -1920,10 +1928,29 @@ async function importPreferencesSection(section: PreferencesBackupSection): Prom
 
   await db.transaction(async (tx) => {
     for (const row of section.settings) {
-      if (!isSettingValueAcceptable(row.key, row.value)) continue;
-
-      await upsertSetting(row.key, row.value, tx);
-      applied.push({ key: row.key, value: row.value });
+      const { key } = row;
+      let { value } = row;
+      // Only transferable preferences may come from a file or WebDAV.
+      // Enabling paid calls and sharing credentials are local decisions.
+      if (EXCLUDED_SETTING_KEYS.has(key) || key === 'captcha_solver_enabled') continue;
+      if (!isSettingValueAcceptable(key, value)) continue;
+      if (key === 'captcha_solver_timeout_sec' && (
+        typeof value !== 'number' || !Number.isInteger(value) || value < 10 || value > 180
+      )) continue;
+      if (key === 'captcha_solver_use_system_proxy' && typeof value !== 'boolean') continue;
+      if (key === 'captcha_solver_base_url') {
+        const parsed = parseCaptchaSolverBaseUrl(value, config);
+        if (!parsed.ok) continue;
+        value = parsed.value;
+        if (value !== config.captchaSolverBaseUrl) {
+          await upsertSetting('captcha_solver_api_token', '', tx);
+          await upsertSetting('captcha_solver_token_bound_base_url', '', tx);
+          await upsertSetting('captcha_solver_enabled', false, tx);
+          await upsertSetting('captcha_solver_allow_authenticated_proxy', false, tx);
+        }
+      }
+      await upsertSetting(key, value, tx);
+      applied.push({ key, value });
     }
   });
 

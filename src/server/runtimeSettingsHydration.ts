@@ -3,6 +3,7 @@ import {
   normalizeTokenRouterFailureCooldownMaxSec,
 } from './config.js';
 import { normalizePayloadRulesConfig } from './services/payloadRules.js';
+import { parseCaptchaSolverBaseUrl } from './shared/captchaSolverSettings.js';
 import { normalizeLogCleanupRetentionDays } from './shared/logCleanupRetentionDays.js';
 
 export function parseSettingFromMap<T>(settingsMap: Map<string, string>, key: string): T | undefined {
@@ -263,6 +264,60 @@ export function applyRuntimeSettings(settingsMap: Map<string, string>) {
 
   const telegramMessageThreadId = parseSettingFromMap<string>(settingsMap, 'telegram_message_thread_id');
   if (typeof telegramMessageThreadId === 'string') config.telegramMessageThreadId = telegramMessageThreadId;
+
+  const captchaSolverEnabled = parseSettingFromMap<boolean>(settingsMap, 'captcha_solver_enabled');
+  if (typeof captchaSolverEnabled === 'boolean') config.captchaSolverEnabled = captchaSolverEnabled;
+
+  const hasStoredBase = settingsMap.has('captcha_solver_base_url');
+  const storedBase = parseCaptchaSolverBaseUrl(parseSettingFromMap(settingsMap, 'captcha_solver_base_url'), config);
+  const rejectedBase = hasStoredBase && !storedBase.ok;
+  const baseChanged = storedBase.ok && storedBase.value !== config.captchaSolverBaseUrl;
+  if (storedBase.ok) config.captchaSolverBaseUrl = storedBase.value;
+
+  if (settingsMap.has('captcha_solver_api_token')) {
+    const token = parseSettingFromMap(settingsMap, 'captcha_solver_api_token');
+    const bound = parseCaptchaSolverBaseUrl(parseSettingFromMap(settingsMap, 'captcha_solver_token_bound_base_url'), config);
+    // Only legacy rows with a valid, explicit stored destination can infer the binding.
+    const legacy = !settingsMap.has('captcha_solver_token_bound_base_url') && storedBase.ok;
+    config.captchaSolverApiToken = typeof token === 'string' ? token.trim() : '';
+    config.captchaSolverTokenBoundBaseUrl = bound.ok ? bound.value : legacy ? storedBase.value : '';
+  }
+
+  const captchaSolverTimeoutSec = parseSettingFromMap<unknown>(settingsMap, 'captcha_solver_timeout_sec');
+  if (
+    typeof captchaSolverTimeoutSec === 'number'
+    && Number.isInteger(captchaSolverTimeoutSec)
+    && captchaSolverTimeoutSec >= 10
+    && captchaSolverTimeoutSec <= 180
+  ) {
+    config.captchaSolverTimeoutSec = captchaSolverTimeoutSec;
+  }
+
+  const captchaSolverUseSystemProxy = parseSettingFromMap<boolean>(settingsMap, 'captcha_solver_use_system_proxy');
+  if (typeof captchaSolverUseSystemProxy === 'boolean') {
+    config.captchaSolverUseSystemProxy = captchaSolverUseSystemProxy;
+  }
+
+  const captchaSolverAllowAuthenticatedProxy = parseSettingFromMap<boolean>(
+    settingsMap,
+    'captcha_solver_allow_authenticated_proxy',
+  );
+  if (typeof captchaSolverAllowAuthenticatedProxy === 'boolean') {
+    config.captchaSolverAllowAuthenticatedProxy = captchaSolverAllowAuthenticatedProxy;
+  } else if (baseChanged) {
+    config.captchaSolverAllowAuthenticatedProxy = false;
+  }
+
+  const mismatchedBinding = !!config.captchaSolverApiToken
+    && config.captchaSolverTokenBoundBaseUrl !== config.captchaSolverBaseUrl;
+  if (rejectedBase || mismatchedBinding) {
+    config.captchaSolverApiToken = '';
+    config.captchaSolverAllowAuthenticatedProxy = false;
+  }
+  if (!config.captchaSolverApiToken) {
+    config.captchaSolverTokenBoundBaseUrl = '';
+    config.captchaSolverEnabled = false;
+  }
 
   const smtpEnabled = parseSettingFromMap<boolean>(settingsMap, 'smtp_enabled');
   if (typeof smtpEnabled === 'boolean') config.smtpEnabled = smtpEnabled;

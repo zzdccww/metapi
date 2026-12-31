@@ -1,7 +1,8 @@
 import type { RequestInit as UndiciRequestInit } from 'undici';
-import { withSiteProxyRequestInit } from '../siteProxy.js';
-
-const SHIELD_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
+import {
+  fetchWithControlPlaneShieldRetry,
+  upsertCookieValue,
+} from '../controlPlaneShield.js';
 
 export function buildNewApiCookieCandidates(token: string): string[] {
   const trimmed = (token || '').trim();
@@ -22,7 +23,7 @@ export function buildNewApiCookieCandidates(token: string): string[] {
 
 export function hasUsableSessionCookie(cookieHeader: string): boolean {
   if (!cookieHeader) return false;
-  const ignored = new Set(['acw_tc', 'acw_sc__v2', 'cdn_sec_tc']);
+  const ignored = new Set(['acw_tc', 'acw_sc__v2', 'cdn_sec_tc', 'cf_clearance']);
   const pairs = cookieHeader.split(';').map((part) => part.trim()).filter(Boolean);
   for (const pair of pairs) {
     const eq = pair.indexOf('=');
@@ -51,27 +52,102 @@ function parseChallengeArg1(html: string): string | null {
   return match?.[1]?.toUpperCase() || null;
 }
 
-function parseChallengeMapping(html: string): number[] | null {
-  const match = html.match(/for\(var m=\[([^\]]+)\],p=L\(0x115\)/);
-  if (!match?.[1]) return null;
-
-  const values = match[1].split(',').map((raw) => {
-    const value = raw.trim().toLowerCase();
-    if (!value) return Number.NaN;
-    if (value.startsWith('0x')) return Number.parseInt(value.slice(2), 16);
-    return Number.parseInt(value, 10);
-  });
-
-  if (values.some((value) => Number.isNaN(value))) return null;
-  return values;
+function isChallengeIdentifierChar(ch: string | undefined): boolean {
+  return !!ch && /[A-Za-z0-9_$]/.test(ch);
 }
 
-// Known limitation, kept for parity with upstream v1.3.1: this table pattern and
-// the mapping pattern above are both quadratic in input length when a body
-// repeats an unterminated array opener. A real 4.3 KB page matches in 0.01 ms;
-// crafted input blocks the event loop for seconds at 64 KB and minutes at 1 MB.
-// Bounding the body is deliberately out of scope here, tracked as separate work.
-const CHALLENGE_STRING_TABLE_PATTERN = /function\s+[\w$]+\(\)\s*\{\s*var\s+[\w$]+\s*=\s*\[([^\]]*)\]/;
+function skipChallengeWhitespace(html: string, index: number): number {
+  let pos = index;
+  while (pos < html.length && /\s/.test(html[pos])) pos += 1;
+  return pos;
+}
+
+function parseChallengeMapping(html: string): number[] | null {
+  // Linear scan replacing the former quadratic regex:
+  // /for\(var m=\[([^\]]+)\],p=L\(0x115\)/
+  const opener = 'for(var m=[';
+  const closer = '],p=L(0x115)';
+  let searchFrom = 0;
+  while (searchFrom < html.length) {
+    const startIdx = html.indexOf(opener, searchFrom);
+    if (startIdx < 0) return null;
+    searchFrom = startIdx + opener.length;
+    const listStart = startIdx + opener.length;
+    const firstCloseIdx = html.indexOf(']', listStart);
+    if (firstCloseIdx < 0) return null;
+    if (firstCloseIdx <= listStart || !html.startsWith(closer, firstCloseIdx)) {
+      // Every opener before this close shares the same first ']' and cannot match.
+      searchFrom = firstCloseIdx + 1;
+      continue;
+    }
+
+    const values = html.slice(listStart, firstCloseIdx).split(',').map((raw) => {
+      const value = raw.trim().toLowerCase();
+      if (!value) return Number.NaN;
+      if (value.startsWith('0x')) return Number.parseInt(value.slice(2), 16);
+      return Number.parseInt(value, 10);
+    });
+
+    if (values.some((value) => Number.isNaN(value))) return null;
+    return values;
+  }
+  return null;
+}
+
+function parseChallengeStringTable(html: string): string | null {
+  // Linear scan replacing the former quadratic regex:
+  // /function\s+[\w$]+\(\)\s*\{\s*var\s+[\w$]+\s*=\s*\[([^\]]*)\]/
+  const marker = 'function';
+  let searchFrom = 0;
+  while (searchFrom < html.length) {
+    const idx = html.indexOf(marker, searchFrom);
+    if (idx < 0) return null;
+    searchFrom = idx + marker.length;
+
+    let pos = idx + marker.length;
+    const wsStart = pos;
+    pos = skipChallengeWhitespace(html, pos);
+    if (pos === wsStart) continue;
+
+    const nameStart = pos;
+    while (pos < html.length && isChallengeIdentifierChar(html[pos])) pos += 1;
+    if (pos === nameStart) continue;
+
+    pos = skipChallengeWhitespace(html, pos);
+    if (html[pos] !== '(' || html[pos + 1] !== ')') continue;
+    pos += 2;
+
+    pos = skipChallengeWhitespace(html, pos);
+    if (html[pos] !== '{') continue;
+    pos += 1;
+
+    pos = skipChallengeWhitespace(html, pos);
+    if (html.slice(pos, pos + 3) !== 'var') continue;
+    pos += 3;
+
+    const varWsStart = pos;
+    pos = skipChallengeWhitespace(html, pos);
+    if (pos === varWsStart) continue;
+
+    const varNameStart = pos;
+    while (pos < html.length && isChallengeIdentifierChar(html[pos])) pos += 1;
+    if (pos === varNameStart) continue;
+
+    pos = skipChallengeWhitespace(html, pos);
+    if (html[pos] !== '=') continue;
+    pos += 1;
+
+    pos = skipChallengeWhitespace(html, pos);
+    if (html[pos] !== '[') continue;
+    pos += 1;
+
+    const end = html.indexOf(']', pos);
+    if (end < 0) return null;
+    return html.slice(pos, end);
+  }
+  return null;
+}
+
 const CHALLENGE_STRING_LITERAL_PATTERN = /'([A-Za-z0-9+/=]*)'/g;
 
 // The challenge page ships a string table encoded with a case-swapped base64
@@ -88,7 +164,7 @@ function decodeChallengeTableEntry(encoded: string): string | null {
 }
 
 function parseChallengeXorSeed(html: string, expectedLength: number): string | null {
-  const table = html.match(CHALLENGE_STRING_TABLE_PATTERN)?.[1];
+  const table = parseChallengeStringTable(html);
   if (!table || expectedLength <= 0) return null;
 
   const candidates = new Set<string>();
@@ -138,133 +214,50 @@ export function solveNewApiAcwScV2(html: string): string | null {
 }
 
 function isShieldChallenge(contentType: string, text: string): boolean {
+  const sample = (text || '').slice(0, 256 * 1024);
   const normalizedType = (contentType || '').toLowerCase();
-  if (normalizedType.includes('text/html') && /var\s+arg1\s*=|acw_sc__v2|cdn_sec_tc|<script/i.test(text)) {
+  if (normalizedType.includes('text/html') && /var\s+arg1\s*=|acw_sc__v2|cdn_sec_tc|<script/i.test(sample)) {
     return true;
   }
-  return /var\s+arg1\s*=/.test(text);
+  return /var\s+arg1\s*=/.test(sample);
 }
 
-function normalizeHeaders(headers?: UndiciRequestInit['headers']): Record<string, string> {
-  const output: Record<string, string> = {};
-  if (!headers) return output;
-
-  if (Array.isArray(headers)) {
-    for (const [key, value] of headers) {
-      output[String(key)] = String(value);
-    }
-    return output;
-  }
-
-  const maybeIterable = headers as { forEach?: (fn: (value: string, key: string) => void) => void };
-  if (typeof maybeIterable.forEach === 'function') {
-    maybeIterable.forEach((value, key) => {
-      output[key] = value;
-    });
-    return output;
-  }
-
-  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
-    if (value === undefined || value === null) continue;
-    output[key] = String(value);
-  }
-  return output;
-}
-
-function upsertCookie(cookieHeader: string, name: string, value: string): string {
-  const parts = cookieHeader.split(';').map((part) => part.trim()).filter(Boolean);
-  let replaced = false;
-  const next = parts.map((part) => {
-    const eq = part.indexOf('=');
-    if (eq < 0) return part;
-    const key = part.slice(0, eq).trim();
-    if (key !== name) return part;
-    replaced = true;
-    return `${name}=${value}`;
-  });
-  if (!replaced) next.push(`${name}=${value}`);
-  return next.join('; ');
-}
-
-function mergeSetCookiePairs(cookieHeader: string, setCookieHeaders: string[]): string {
-  let merged = cookieHeader;
-  for (const raw of setCookieHeaders) {
-    if (!raw) continue;
-    const firstPair = raw.split(';')[0]?.trim();
-    if (!firstPair) continue;
-    const eq = firstPair.indexOf('=');
-    if (eq <= 0) continue;
-    const name = firstPair.slice(0, eq).trim();
-    const value = firstPair.slice(eq + 1);
-    merged = upsertCookie(merged, name, value);
-  }
-  return merged;
-}
-
-function parseJsonSafe<T>(text: string): T | null {
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    return null;
-  }
-}
-
-function collectSetCookieHeaders(headers: { get(name: string): string | null; getSetCookie?: () => string[] }): string[] {
-  const getSetCookie = headers.getSetCookie;
-  if (typeof getSetCookie === 'function') {
-    return getSetCookie.call(headers) || [];
-  }
-
-  const single = headers.get('set-cookie');
-  return single ? [single] : [];
+export interface NewApiShieldRetryOptions {
+  allowChallengeReplay?: boolean;
+  allowCloudflareSolver?: boolean;
+  deadlineMs?: number;
+  signal?: AbortSignal;
+  maxResponseBytes?: number;
 }
 
 export async function fetchJsonWithShieldCookieRetry<T>(
   url: string,
   options?: UndiciRequestInit,
+  shieldOptions?: NewApiShieldRetryOptions,
 ): Promise<{ data: T | null; cookieHeader: string }> {
-  const { fetch } = await import('undici');
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'User-Agent': SHIELD_USER_AGENT,
-    ...normalizeHeaders(options?.headers),
+  const result = await fetchWithControlPlaneShieldRetry<T>(url, options, {
+    maxAttempts: 3,
+    allowChallengeReplay: shieldOptions?.allowChallengeReplay,
+    allowCloudflareSolver: shieldOptions?.allowCloudflareSolver,
+    deadlineMs: shieldOptions?.deadlineMs,
+    signal: shieldOptions?.signal,
+    maxResponseBytes: shieldOptions?.maxResponseBytes,
+    onCustomChallenge: ({ contentType, text, cookieHeader }) => {
+      if (!isShieldChallenge(contentType, text)) return null;
+      if (!cookieHeader) return null;
+
+      const acwScV2 = solveNewApiAcwScV2(text.slice(0, 256 * 1024));
+      if (!acwScV2) return null;
+
+      return {
+        retry: true,
+        cookieHeader: upsertCookieValue(cookieHeader, 'acw_sc__v2', acwScV2),
+      };
+    },
+  });
+
+  return {
+    data: result.jsonParsed ? result.parsed : null,
+    cookieHeader: result.cookieHeader,
   };
-
-  let cookieHeader = headers.Cookie || headers.cookie || '';
-  if (cookieHeader) {
-    headers.Cookie = cookieHeader;
-    delete headers.cookie;
-  }
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const requestOptions: UndiciRequestInit = {
-      ...options,
-      body: options?.body ?? undefined,
-      headers,
-    };
-    const proxiedRequestOptions = await withSiteProxyRequestInit(url, requestOptions);
-    const response = await fetch(url, proxiedRequestOptions);
-    const text = await response.text();
-
-    cookieHeader = mergeSetCookiePairs(cookieHeader, collectSetCookieHeaders(response.headers));
-    const parsed = parseJsonSafe<T>(text);
-    if (parsed) return { data: parsed, cookieHeader };
-
-    if (!isShieldChallenge(response.headers.get('content-type') || '', text)) {
-      return { data: null, cookieHeader };
-    }
-    if (!cookieHeader) {
-      return { data: null, cookieHeader };
-    }
-
-    const acwScV2 = solveNewApiAcwScV2(text);
-    if (!acwScV2) {
-      return { data: null, cookieHeader };
-    }
-
-    cookieHeader = upsertCookie(cookieHeader, 'acw_sc__v2', acwScV2);
-    headers.Cookie = cookieHeader;
-  }
-
-  return { data: null, cookieHeader };
 }

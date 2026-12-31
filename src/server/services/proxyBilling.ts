@@ -73,6 +73,8 @@ export async function resolveProxyLogBilling(
     cacheCreationTokens,
     promptTokensIncludeCache,
     billingPricingOverride,
+    // Billing runs inline on the downstream data plane; never invoke the solver.
+    allowCaptchaSolver: false,
   };
 
   let estimatedCost = await estimateProxyCost(billingInput);

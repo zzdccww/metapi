@@ -5,6 +5,7 @@ import { updateBalanceRefreshCron, updateCheckinCron, updateLogCleanupSettings }
 import { ensureDefaultSitesSeeded } from './defaultSiteSeedService.js';
 import { startProxyLogRetentionService } from './proxyLogRetentionService.js';
 import { invalidateSiteProxyCache } from './siteProxy.js';
+import { clearCaptchaSolverRuntimeState } from './captchaSolverService.js';
 
 export const FACTORY_RESET_ADMIN_TOKEN = 'change-me-admin-token';
 
@@ -82,6 +83,7 @@ function resetRuntimeConfigToInitialState(preserved: PreservedInfrastructureStat
   });
   startProxyLogRetentionService();
   invalidateSiteProxyCache();
+  clearCaptchaSolverRuntimeState();
 }
 
 async function restoreInfrastructureSettings(preserved: PreservedInfrastructureState): Promise<void> {

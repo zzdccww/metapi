@@ -33,7 +33,16 @@ import {
   parseRuntimeSettingsPayload,
   parseBackupWebdavConfigPayload,
   parseBackupWebdavExportPayload,
+  parseCaptchaSolverTestPayload,
 } from '../../contracts/settingsRoutePayloads.js';
+import {
+  clearCaptchaSolverRuntimeState,
+  DEFAULT_CAPTCHA_SOLVER_BASE_URL,
+  normalizeCaptchaSolverBaseUrl,
+  testCaptchaSolverConnection,
+  validateCaptchaSolverBaseUrl,
+} from '../../services/captchaSolverService.js';
+import { saveCaptchaSolverSettings } from '../../services/captchaSolverSettingsService.js';
 import { formatUtcSqlDateTime, getResolvedTimeZone } from '../../services/localTimeService.js';
 import { findInvalidIpAllowlistEntries, isIpAllowed } from '../../middleware/auth.js';
 import { normalizeClientIp } from '../../shared/clientIp.js';
@@ -88,6 +97,12 @@ interface RuntimeSettingsBody {
   telegramChatId?: string;
   telegramUseSystemProxy?: boolean;
   telegramMessageThreadId?: string;
+  captchaSolverEnabled?: boolean;
+  captchaSolverBaseUrl?: string;
+  captchaSolverApiToken?: string;
+  captchaSolverTimeoutSec?: number;
+  captchaSolverUseSystemProxy?: boolean;
+  captchaSolverAllowAuthenticatedProxy?: boolean;
   smtpEnabled?: boolean;
   smtpHost?: string;
   smtpPort?: number;
@@ -624,6 +639,31 @@ function applyImportedSettingToRuntime(key: string, value: unknown) {
       config.telegramMessageThreadId = value.trim();
       return;
     }
+    case 'captcha_solver_base_url': {
+      if (typeof value !== 'string') return;
+      // importPreferencesSection validated and committed this change with the revocations.
+      if (config.captchaSolverBaseUrl !== value) {
+        config.captchaSolverBaseUrl = value;
+        config.captchaSolverApiToken = '';
+        config.captchaSolverTokenBoundBaseUrl = '';
+        config.captchaSolverEnabled = false;
+        config.captchaSolverAllowAuthenticatedProxy = false;
+      }
+      clearCaptchaSolverRuntimeState();
+      return;
+    }
+    case 'captcha_solver_timeout_sec': {
+      if (typeof value !== 'number') return;
+      config.captchaSolverTimeoutSec = value;
+      clearCaptchaSolverRuntimeState();
+      return;
+    }
+    case 'captcha_solver_use_system_proxy': {
+      if (typeof value !== 'boolean') return;
+      config.captchaSolverUseSystemProxy = value;
+      clearCaptchaSolverRuntimeState();
+      return;
+    }
     case 'smtp_enabled': {
       config.smtpEnabled = !!value;
       return;
@@ -753,6 +793,13 @@ function getRuntimeSettingsResponse(currentAdminIp = '') {
     telegramChatId: config.telegramChatId,
     telegramUseSystemProxy: config.telegramUseSystemProxy,
     telegramMessageThreadId: config.telegramMessageThreadId,
+    captchaSolverEnabled: config.captchaSolverEnabled,
+    captchaSolverBaseUrl: config.captchaSolverBaseUrl,
+    captchaSolverApiTokenMasked: maskSecret(config.captchaSolverApiToken),
+    captchaSolverTokenBoundBaseUrl: config.captchaSolverTokenBoundBaseUrl,
+    captchaSolverTimeoutSec: config.captchaSolverTimeoutSec,
+    captchaSolverUseSystemProxy: config.captchaSolverUseSystemProxy,
+    captchaSolverAllowAuthenticatedProxy: config.captchaSolverAllowAuthenticatedProxy,
     smtpEnabled: config.smtpEnabled,
     smtpHost: config.smtpHost,
     smtpPort: config.smtpPort,
@@ -898,6 +945,26 @@ export async function settingsRoutes(app: FastifyInstance) {
     }
   });
 
+  app.post<{ Body: unknown }>('/api/settings/captcha-solver/test', async (request, reply) => {
+    const parsedBody = parseCaptchaSolverTestPayload(request.body);
+    if (!parsedBody.success) {
+      return reply.code(400).send({ success: false, message: parsedBody.error });
+    }
+    const data = parsedBody.data;
+    const result = await testCaptchaSolverConnection(data);
+    if (!result.ok) {
+      return reply.code(400).send({
+        success: false,
+        code: result.code,
+        message: result.message || '求解器连通性测试失败',
+      });
+    }
+    return {
+      success: true,
+      ...result.balance,
+    };
+  });
+
   app.put<{ Body: unknown }>('/api/settings/runtime', async (request, reply) => {
     const parsedBody = parseRuntimeSettingsPayload(request.body);
     if (!parsedBody.success) {
@@ -985,6 +1052,94 @@ export async function settingsRoutes(app: FastifyInstance) {
       return reply.code(400).send({ success: false, message: 'Telegram API Base URL 无效，请填写 http/https 地址' });
     } else if (body.telegramMessageThreadId !== undefined && nextTelegramMessageThreadId && !isValidTelegramMessageThreadId(nextTelegramMessageThreadId)) {
       return reply.code(400).send({ success: false, message: 'Telegram Topic ID 格式无效，需要正整数' });
+    }
+
+    const captchaSolverTouched = body.captchaSolverEnabled !== undefined
+      || body.captchaSolverBaseUrl !== undefined
+      || body.captchaSolverApiToken !== undefined
+      || body.captchaSolverTimeoutSec !== undefined
+      || body.captchaSolverUseSystemProxy !== undefined
+      || body.captchaSolverAllowAuthenticatedProxy !== undefined;
+    const nextCaptchaSolverEnabled = body.captchaSolverEnabled !== undefined
+      ? !!body.captchaSolverEnabled
+      : config.captchaSolverEnabled;
+    const currentCaptchaSolverBaseUrl = normalizeCaptchaSolverBaseUrl(config.captchaSolverBaseUrl)
+      || DEFAULT_CAPTCHA_SOLVER_BASE_URL;
+    let nextCaptchaSolverBaseUrl = currentCaptchaSolverBaseUrl;
+    if (body.captchaSolverBaseUrl !== undefined) {
+      const rawBaseUrl = String(body.captchaSolverBaseUrl || '').trim();
+      const validation = validateCaptchaSolverBaseUrl(rawBaseUrl);
+      if (!validation.ok) {
+        return reply.code(400).send({
+          success: false,
+          code: validation.code,
+          message: validation.message,
+        });
+      }
+      nextCaptchaSolverBaseUrl = validation.value;
+    }
+    const baseUrlChanged = nextCaptchaSolverBaseUrl !== currentCaptchaSolverBaseUrl;
+    const currentCaptchaSolverApiToken = (config.captchaSolverApiToken || '').trim();
+    const currentCaptchaSolverTokenBoundBaseUrl = config.captchaSolverTokenBoundBaseUrl
+      ? normalizeCaptchaSolverBaseUrl(config.captchaSolverTokenBoundBaseUrl)
+      : '';
+    const captchaSolverTokenProvided = body.captchaSolverApiToken !== undefined;
+    const providedCaptchaSolverApiToken = captchaSolverTokenProvided
+      ? String(body.captchaSolverApiToken || '').trim()
+      : '';
+    if (baseUrlChanged && !captchaSolverTokenProvided && currentCaptchaSolverApiToken) {
+      return reply.code(400).send({
+        success: false,
+        code: 'TOKEN_BASE_URL_MISMATCH',
+        message: '更改求解器 API 地址时必须重新填写 API Token（或显式传空字符串清空 Token）',
+      });
+    }
+    let nextCaptchaSolverApiToken: string;
+    let nextCaptchaSolverTokenBoundBaseUrl: string;
+    if (captchaSolverTokenProvided) {
+      nextCaptchaSolverApiToken = providedCaptchaSolverApiToken;
+      nextCaptchaSolverTokenBoundBaseUrl = nextCaptchaSolverApiToken
+        ? nextCaptchaSolverBaseUrl
+        : '';
+    } else if (baseUrlChanged) {
+      nextCaptchaSolverApiToken = '';
+      nextCaptchaSolverTokenBoundBaseUrl = '';
+    } else {
+      nextCaptchaSolverApiToken = currentCaptchaSolverApiToken;
+      nextCaptchaSolverTokenBoundBaseUrl = (
+        currentCaptchaSolverApiToken
+        && currentCaptchaSolverTokenBoundBaseUrl === nextCaptchaSolverBaseUrl
+      )
+        ? currentCaptchaSolverTokenBoundBaseUrl
+        : '';
+    }
+    let nextCaptchaSolverTimeoutSec = config.captchaSolverTimeoutSec;
+    if (body.captchaSolverTimeoutSec !== undefined) {
+      const rawTimeout = Number(body.captchaSolverTimeoutSec);
+      if (!Number.isFinite(rawTimeout) || !Number.isInteger(rawTimeout) || rawTimeout < 10 || rawTimeout > 180) {
+        return reply.code(400).send({ success: false, message: '求解器超时时间必须是 10 到 180 的整数秒' });
+      }
+      nextCaptchaSolverTimeoutSec = rawTimeout;
+    }
+    const nextCaptchaSolverUseSystemProxy = body.captchaSolverUseSystemProxy !== undefined
+      ? !!body.captchaSolverUseSystemProxy
+      : config.captchaSolverUseSystemProxy;
+    const nextCaptchaSolverAllowAuthenticatedProxy = body.captchaSolverAllowAuthenticatedProxy !== undefined
+      ? !!body.captchaSolverAllowAuthenticatedProxy
+      : !baseUrlChanged && config.captchaSolverAllowAuthenticatedProxy;
+    if (captchaSolverTouched && nextCaptchaSolverEnabled) {
+      if (
+        !nextCaptchaSolverApiToken
+        || nextCaptchaSolverTokenBoundBaseUrl !== nextCaptchaSolverBaseUrl
+      ) {
+        return reply.code(400).send({
+          success: false,
+          message: '启用求解器时必须填写与当前 API 地址绑定的 API Token',
+        });
+      }
+      if (!normalizeCaptchaSolverBaseUrl(nextCaptchaSolverBaseUrl)) {
+        return reply.code(400).send({ success: false, message: '求解器 API 地址无效，请填写合法的 http/https 地址' });
+      }
     }
 
     const checkinScheduleTouched = body.checkinCron !== undefined
@@ -1567,6 +1722,25 @@ export async function settingsRoutes(app: FastifyInstance) {
       upsertSetting('telegram_message_thread_id', config.telegramMessageThreadId);
     }
 
+    if (captchaSolverTouched) {
+      if (nextCaptchaSolverEnabled !== config.captchaSolverEnabled) {
+        changedLabels.push(nextCaptchaSolverEnabled ? '启用人机验证求解器' : '关闭人机验证求解器');
+      }
+      if (baseUrlChanged) changedLabels.push('人机验证求解器 API 地址');
+      if (nextCaptchaSolverApiToken !== config.captchaSolverApiToken) {
+        changedLabels.push('人机验证求解器 API Token');
+      }
+      if (nextCaptchaSolverTimeoutSec !== config.captchaSolverTimeoutSec) {
+        changedLabels.push('人机验证求解器超时（' + config.captchaSolverTimeoutSec + 's -> ' + nextCaptchaSolverTimeoutSec + 's）');
+      }
+      if (nextCaptchaSolverUseSystemProxy !== config.captchaSolverUseSystemProxy) {
+        changedLabels.push('人机验证求解器使用系统代理');
+      }
+      if (nextCaptchaSolverAllowAuthenticatedProxy !== config.captchaSolverAllowAuthenticatedProxy) {
+        changedLabels.push('人机验证求解器允许共享认证代理');
+      }
+    }
+
     if (body.smtpEnabled !== undefined) {
       if (!!body.smtpEnabled !== config.smtpEnabled) {
         changedLabels.push('SMTP 开关');
@@ -1726,6 +1900,20 @@ export async function settingsRoutes(app: FastifyInstance) {
     if (pendingPayloadRules !== undefined) {
       config.payloadRules = pendingPayloadRules;
       await upsertSetting('payload_rules', pendingPayloadRules);
+    }
+
+    if (captchaSolverTouched) {
+      await saveCaptchaSolverSettings({
+        captchaSolverEnabled: body.captchaSolverEnabled,
+        captchaSolverBaseUrl: body.captchaSolverBaseUrl !== undefined ? nextCaptchaSolverBaseUrl : undefined,
+        captchaSolverApiToken: captchaSolverTokenProvided ? nextCaptchaSolverApiToken : undefined,
+        captchaSolverTokenBoundBaseUrl: captchaSolverTokenProvided || baseUrlChanged
+          ? nextCaptchaSolverTokenBoundBaseUrl : undefined,
+        captchaSolverTimeoutSec: body.captchaSolverTimeoutSec,
+        captchaSolverUseSystemProxy: body.captchaSolverUseSystemProxy,
+        captchaSolverAllowAuthenticatedProxy: baseUrlChanged ? nextCaptchaSolverAllowAuthenticatedProxy
+          : body.captchaSolverAllowAuthenticatedProxy,
+      });
     }
 
     if (changedLabels.length > 0) {

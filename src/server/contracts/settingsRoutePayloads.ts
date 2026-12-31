@@ -10,6 +10,12 @@ const runtimeSettingsPayloadSchema = z.object({
   serverChanEnabled: z.boolean().optional(),
   telegramEnabled: z.boolean().optional(),
   telegramUseSystemProxy: z.boolean().optional(),
+  captchaSolverEnabled: z.boolean().optional(),
+  captchaSolverBaseUrl: z.string().optional(),
+  captchaSolverApiToken: z.string().optional(),
+  captchaSolverTimeoutSec: z.number().optional(),
+  captchaSolverUseSystemProxy: z.boolean().optional(),
+  captchaSolverAllowAuthenticatedProxy: z.boolean().optional(),
   smtpEnabled: z.boolean().optional(),
   smtpSecure: z.boolean().optional(),
   logCleanupUsageLogsEnabled: z.boolean().optional(),
@@ -18,6 +24,12 @@ const runtimeSettingsPayloadSchema = z.object({
 
 const systemProxyTestPayloadSchema = z.object({
   proxyUrl: z.string().optional(),
+}).passthrough();
+
+const captchaSolverTestPayloadSchema = z.object({
+  baseUrl: z.string().optional(),
+  apiToken: z.string().optional(),
+  useSystemProxy: z.boolean().optional(),
 }).passthrough();
 
 const databaseMigrationPayloadSchema = z.object({
@@ -52,6 +64,7 @@ export type BackupImportPayload = z.output<typeof backupImportPayloadSchema>;
 export type DatabaseMigrationPayload = z.output<typeof databaseMigrationPayloadSchema>;
 export type RuntimeSettingsPayload = z.output<typeof runtimeSettingsPayloadSchema>;
 export type SystemProxyTestPayload = z.output<typeof systemProxyTestPayloadSchema>;
+export type CaptchaSolverTestPayload = z.output<typeof captchaSolverTestPayloadSchema>;
 
 function normalizeSettingsPayloadInput(input: unknown): unknown {
   return input === undefined ? {} : input;
@@ -102,6 +115,24 @@ function formatSettingsPayloadError(error: z.ZodError): string {
   if (firstPath === 'telegramUseSystemProxy') {
     return 'Telegram 使用系统代理格式无效：需要 boolean';
   }
+  if (firstPath === 'captchaSolverEnabled') {
+    return '人机验证求解器开关格式无效：需要 boolean';
+  }
+  if (firstPath === 'captchaSolverUseSystemProxy') {
+    return '人机验证求解器使用系统代理格式无效：需要 boolean';
+  }
+  if (firstPath === 'captchaSolverBaseUrl') {
+    return '人机验证求解器地址格式无效：需要 string';
+  }
+  if (firstPath === 'captchaSolverApiToken') {
+    return '人机验证求解器 Token 格式无效：需要 string';
+  }
+  if (firstPath === 'captchaSolverTimeoutSec') {
+    return '人机验证求解器超时时间无效：需要数字';
+  }
+  if (firstPath === 'captchaSolverAllowAuthenticatedProxy') {
+    return '人机验证求解器代理认证共享开关格式无效：需要 boolean';
+  }
   if (firstPath === 'smtpEnabled') {
     return 'SMTP 开关格式无效：需要 boolean';
   }
@@ -135,6 +166,21 @@ export function parseRuntimeSettingsPayload(input: unknown):
 export function parseSystemProxyTestPayload(input: unknown):
 { success: true; data: SystemProxyTestPayload } | { success: false; error: string } {
   const result = systemProxyTestPayloadSchema.safeParse(normalizeSettingsPayloadInput(input));
+  if (!result.success) {
+    return {
+      success: false,
+      error: formatSettingsPayloadError(result.error),
+    };
+  }
+  return {
+    success: true,
+    data: result.data,
+  };
+}
+
+export function parseCaptchaSolverTestPayload(input: unknown):
+{ success: true; data: CaptchaSolverTestPayload } | { success: false; error: string } {
+  const result = captchaSolverTestPayloadSchema.safeParse(normalizeSettingsPayloadInput(input));
   if (!result.success) {
     return {
       success: false,

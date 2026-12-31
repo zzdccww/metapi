@@ -59,6 +59,10 @@ import {
 } from "../../services/apiKeyBatch.js";
 import { createManualAccount } from "../../services/manualAccountCreationService.js";
 import { normalizePlatformUserId } from "../../services/platformUserId.js";
+import {
+  DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+  runWithControlPlaneDeadline,
+} from "../../services/controlPlaneDeadline.js";
 
 type AccountWithSiteRow = {
   accounts: typeof schema.accounts.$inferSelect;
@@ -252,8 +256,7 @@ function normalizeLoginFailure(
     lowered.includes("acw_sc__v2") ||
     lowered.includes("var arg1") ||
     lowered.includes("captcha") ||
-    lowered.includes("challenge") ||
-    lowered.includes("cloudflare tunnel error");
+    lowered.includes("challenge");
 
   if (looksLikeHtmlJsonParseError || looksLikeShieldChallenge) {
     return {
@@ -281,24 +284,6 @@ function summarizeAccountHealthRefresh(results: AccountHealthRefreshResult[]) {
     failed: results.filter((item) => item.status === "failed").length,
     skipped: results.filter((item) => item.status === "skipped").length,
   };
-}
-
-async function withTimeout<T>(
-  fn: () => Promise<T>,
-  timeoutMs: number,
-  timeoutMessage: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      fn(),
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 }
 
 function isVerificationTimeoutError(error: unknown): boolean {
@@ -329,18 +314,29 @@ async function getModelsWithSiteApiEndpointPool(
   platformUserId?: number,
 ): Promise<string[]> {
   const timeoutMessage = buildAccountVerifyTimeoutMessage();
-  const deadline = Date.now() + ACCOUNT_VERIFY_TIMEOUT_MS;
-  return runWithSiteApiEndpointPool(site, (target) => {
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) {
-      throw new Error(timeoutMessage);
-    }
-    return withTimeout(
-      () => adapter.getModels(target.baseUrl, accessToken, platformUserId),
-      remainingMs,
+  return runWithControlPlaneDeadline(
+    {
+      timeoutMs: ACCOUNT_VERIFY_TIMEOUT_MS,
+      maxSolverSubmits: 1,
       timeoutMessage,
-    );
-  });
+    },
+    async () => {
+      const deadline = Date.now() + ACCOUNT_VERIFY_TIMEOUT_MS;
+      return runWithSiteApiEndpointPool(site, (target) => {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(timeoutMessage);
+        }
+        return runWithControlPlaneDeadline(
+          {
+            timeoutMs: remainingMs,
+            timeoutMessage,
+          },
+          () => adapter.getModels(target.baseUrl, accessToken, platformUserId),
+        );
+      });
+    },
+  );
 }
 
 function resolveUserIdFailureReason(
@@ -416,10 +412,13 @@ async function refreshRuntimeHealthForRow(
   }
 
   try {
-    await withTimeout(
+    await runWithControlPlaneDeadline(
+      {
+        timeoutMs: ACCOUNT_HEALTH_REFRESH_TIMEOUT_MS,
+        maxSolverSubmits: 1,
+        timeoutMessage: `站点健康检查超时（${Math.max(1, Math.round(ACCOUNT_HEALTH_REFRESH_TIMEOUT_MS / 1000))}s）`,
+      },
       () => refreshBalance(accountId),
-      ACCOUNT_HEALTH_REFRESH_TIMEOUT_MS,
-      `站点健康检查超时（${Math.max(1, Math.round(ACCOUNT_HEALTH_REFRESH_TIMEOUT_MS / 1000))}s）`,
     );
     const refreshedAccount = await db
       .select()
@@ -525,144 +524,165 @@ export async function accountsRoutes(app: FastifyInstance) {
       if (!adapter)
         return { success: false, message: `不支持的平台: ${site.platform}` };
 
-      // Login to the target site
-      const loginResult = await adapter.login(site.url, username, password);
-      if (!loginResult.success || !loginResult.accessToken) {
-        const normalizedFailure = normalizeLoginFailure(loginResult.message);
-        return {
-          success: false,
-          shieldBlocked: normalizedFailure.shieldBlocked,
-          message: normalizedFailure.message,
-        };
-      }
-
-      const guessedPlatformUserId = guessPlatformUserIdFromUsername(username);
-      const platformUserId = normalizePlatformUserId(loginResult.platformUserId) ?? guessedPlatformUserId;
-
-      // Auto-fetch API token(s)
-      let apiToken: string | null = null;
-      let apiTokens: Array<{
-        name?: string | null;
-        key?: string | null;
-        enabled?: boolean | null;
-      }> = [];
+      // Login to the target site (bounded business task with a single solver submit).
       try {
-        apiToken = await adapter.getApiToken(
-          site.url,
-          loginResult.accessToken,
-          platformUserId,
-        );
-      } catch {}
-      try {
-        apiTokens = await adapter.getApiTokens(
-          site.url,
-          loginResult.accessToken,
-          platformUserId,
-        );
-      } catch {}
-
-      const preferredApiToken =
-        apiTokens.find((token) => token.enabled !== false && token.key)?.key ||
-        apiToken ||
-        null;
-      const existing = await db
-        .select()
-        .from(schema.accounts)
-        .where(
-          and(
-            eq(schema.accounts.siteId, siteId),
-            eq(schema.accounts.username, username),
-          ),
-        )
-        .get();
-
-      const extraConfigPatch: Record<string, unknown> = {
-        credentialMode: "session",
-        autoRelogin: {
-          username,
-          passwordCipher: encryptAccountPassword(password),
-          updatedAt: new Date().toISOString(),
-        },
-      };
-      if (platformUserId) {
-        extraConfigPatch.platformUserId = platformUserId;
-      }
-      const extraConfig = mergeAccountExtraConfig(
-        existing?.extraConfig,
-        extraConfigPatch,
-      );
-
-      // Create or update account
-      let accountId = existing?.id;
-      if (existing) {
-        await db
-          .update(schema.accounts)
-          .set({
-            accessToken: loginResult.accessToken,
-            apiToken: preferredApiToken || undefined,
-            checkinEnabled: true,
-            status: "active",
-            extraConfig,
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(schema.accounts.id, existing.id))
-          .run();
-      } else {
-        const created = await insertAndGetById<
-          typeof schema.accounts.$inferSelect
-        >({
-          table: schema.accounts,
-          idColumn: schema.accounts.id,
-          values: {
-            siteId,
-            username,
-            accessToken: loginResult.accessToken,
-            apiToken: preferredApiToken || undefined,
-            checkinEnabled: true,
-            extraConfig,
-            isPinned: false,
-            sortOrder: await getNextAccountSortOrder(),
+        return await runWithControlPlaneDeadline(
+          {
+            timeoutMs: DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+            maxSolverSubmits: 1,
+            timeoutMessage: "Login timed out",
           },
-          insertErrorMessage: "account create failed",
-          loadErrorMessage: "account create failed",
-        });
-        accountId = created.id;
+          async () => {
+            const loginResult = await adapter.login(site.url, username, password);
+            if (!loginResult.success || !loginResult.accessToken) {
+              const normalizedFailure = normalizeLoginFailure(loginResult.message);
+              return {
+                success: false,
+                shieldBlocked: normalizedFailure.shieldBlocked,
+                message: normalizedFailure.message,
+              };
+            }
+
+            const guessedPlatformUserId = guessPlatformUserIdFromUsername(username);
+            const platformUserId = normalizePlatformUserId(loginResult.platformUserId) ?? guessedPlatformUserId;
+
+            // Auto-fetch API token(s)
+            let apiToken: string | null = null;
+            let apiTokens: Array<{
+              name?: string | null;
+              key?: string | null;
+              enabled?: boolean | null;
+            }> = [];
+            try {
+              apiToken = await adapter.getApiToken(
+                site.url,
+                loginResult.accessToken,
+                platformUserId,
+              );
+            } catch {}
+            try {
+              apiTokens = await adapter.getApiTokens(
+                site.url,
+                loginResult.accessToken,
+                platformUserId,
+              );
+            } catch {}
+
+            const preferredApiToken =
+              apiTokens.find((token) => token.enabled !== false && token.key)?.key ||
+              apiToken ||
+              null;
+            const existing = await db
+              .select()
+              .from(schema.accounts)
+              .where(
+                and(
+                  eq(schema.accounts.siteId, siteId),
+                  eq(schema.accounts.username, username),
+                ),
+              )
+              .get();
+
+            const extraConfigPatch: Record<string, unknown> = {
+              credentialMode: "session",
+              autoRelogin: {
+                username,
+                passwordCipher: encryptAccountPassword(password),
+                updatedAt: new Date().toISOString(),
+              },
+            };
+            if (platformUserId) {
+              extraConfigPatch.platformUserId = platformUserId;
+            }
+            const extraConfig = mergeAccountExtraConfig(
+              existing?.extraConfig,
+              extraConfigPatch,
+            );
+
+            // Create or update account
+            let accountId = existing?.id;
+            if (existing) {
+              await db
+                .update(schema.accounts)
+                .set({
+                  accessToken: loginResult.accessToken,
+                  apiToken: preferredApiToken || undefined,
+                  checkinEnabled: true,
+                  status: "active",
+                  extraConfig,
+                  updatedAt: new Date().toISOString(),
+                })
+                .where(eq(schema.accounts.id, existing.id))
+                .run();
+            } else {
+              const created = await insertAndGetById<
+                typeof schema.accounts.$inferSelect
+              >({
+                table: schema.accounts,
+                idColumn: schema.accounts.id,
+                values: {
+                  siteId,
+                  username,
+                  accessToken: loginResult.accessToken,
+                  apiToken: preferredApiToken || undefined,
+                  checkinEnabled: true,
+                  extraConfig,
+                  isPinned: false,
+                  sortOrder: await getNextAccountSortOrder(),
+                },
+                insertErrorMessage: "account create failed",
+                loadErrorMessage: "account create failed",
+              });
+              accountId = created.id;
+            }
+
+            const result = await db
+              .select()
+              .from(schema.accounts)
+              .where(eq(schema.accounts.id, accountId!))
+              .get();
+            if (!result) {
+              return { success: false, message: "account create failed" };
+            }
+
+            await convergeAccountMutation({
+              accountId: result.id,
+              preferredApiToken,
+              defaultTokenSource: "sync",
+              upstreamTokens: apiTokens,
+              refreshBalance: true,
+              refreshModels: true,
+              rebuildRoutes: true,
+              continueOnError: true,
+            });
+
+            const account = await db
+              .select()
+              .from(schema.accounts)
+              .where(eq(schema.accounts.id, result.id))
+              .get();
+            return {
+              success: true,
+              account,
+              apiTokenFound: !!preferredApiToken,
+              tokenCount: apiTokens.length,
+              reusedAccount: !!existing,
+            };
+          },
+        );
+      } catch (err: any) {
+        if (err?.name === "AbortError" || err?.message === "Login timed out") {
+          return {
+            success: false,
+            shieldBlocked: false,
+            message: err?.message || "Login timed out",
+          };
+        }
+        throw err;
       }
-
-      const result = await db
-        .select()
-        .from(schema.accounts)
-        .where(eq(schema.accounts.id, accountId!))
-        .get();
-      if (!result) {
-        return { success: false, message: "account create failed" };
-      }
-
-      await convergeAccountMutation({
-        accountId: result.id,
-        preferredApiToken,
-        defaultTokenSource: "sync",
-        upstreamTokens: apiTokens,
-        refreshBalance: true,
-        refreshModels: true,
-        rebuildRoutes: true,
-        continueOnError: true,
-      });
-
-      const account = await db
-        .select()
-        .from(schema.accounts)
-        .where(eq(schema.accounts.id, result.id))
-        .get();
-      return {
-        success: true,
-        account,
-        apiTokenFound: !!preferredApiToken,
-        tokenCount: apiTokens.length,
-        reusedAccount: !!existing,
-      };
     },
   );
+
 
   // Verify credentials against a site.
   app.post<{ Body: unknown }>(
@@ -921,11 +941,13 @@ export async function accountsRoutes(app: FastifyInstance) {
       try {
         result = await withAccountProxyOverride(
           parsedProxyUrl.proxyUrl,
-          () => withTimeout(
-            () =>
-              adapter.verifyToken(site.url, accessToken, parsedPlatformUserId),
-            ACCOUNT_VERIFY_TIMEOUT_MS,
-            `Token verification timed out (${Math.max(1, Math.round(ACCOUNT_VERIFY_TIMEOUT_MS / 1000))}s)`,
+          () => runWithControlPlaneDeadline(
+            {
+              timeoutMs: ACCOUNT_VERIFY_TIMEOUT_MS,
+              maxSolverSubmits: 1,
+              timeoutMessage: `Token verification timed out (${Math.max(1, Math.round(ACCOUNT_VERIFY_TIMEOUT_MS / 1000))}s)`,
+            },
+            () => adapter.verifyToken(site.url, accessToken, parsedPlatformUserId),
           ),
         );
       } catch (err: any) {

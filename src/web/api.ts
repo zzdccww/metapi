@@ -329,6 +329,25 @@ export type SystemProxyTestRequest = {
   proxyUrl?: string;
 };
 
+export type CaptchaSolverTestRequest = {
+  baseUrl?: string;
+  apiToken?: string;
+  useSystemProxy?: boolean;
+};
+
+export type CaptchaSolverTestResponse = {
+  success: true;
+  balance: number;
+  quotaTotal: number;
+  quotaUsed: number;
+  dailyLimit: number;
+  dailyUsed: number;
+  rpmLimit: number;
+  concurrencyLimit: number;
+  inFlight: number;
+  expiresAt: string | null;
+};
+
 export type SystemProxyTestResponse = {
   success: true;
   proxyUrl: string;
@@ -387,6 +406,12 @@ export type RuntimeSettingsPayload = {
   telegramChatId?: string;
   telegramUseSystemProxy?: boolean;
   telegramMessageThreadId?: string;
+  captchaSolverEnabled?: boolean;
+  captchaSolverBaseUrl?: string;
+  captchaSolverApiToken?: string;
+  captchaSolverTimeoutSec?: number;
+  captchaSolverUseSystemProxy?: boolean;
+  captchaSolverAllowAuthenticatedProxy?: boolean;
   smtpEnabled?: boolean;
   smtpHost?: string;
   smtpPort?: number;
@@ -1297,6 +1322,12 @@ export const api = {
       body: JSON.stringify(data),
       timeoutMs: 20_000,
     }),
+  testCaptchaSolver: (data: CaptchaSolverTestRequest) =>
+    request("/api/settings/captcha-solver/test", {
+      method: "POST",
+      body: JSON.stringify(data),
+      timeoutMs: 20_000,
+    }) as Promise<CaptchaSolverTestResponse>,
   getRuntimeDatabaseConfig: () => request("/api/settings/database/runtime"),
   updateRuntimeDatabaseConfig: (data: {
     dialect: "sqlite" | "mysql" | "postgres";

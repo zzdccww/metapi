@@ -19,8 +19,9 @@ This directory contains guidelines for backend development. Fill in each file wi
 | [Schema Introspection](./schema-introspection.md) | Base-table ownership, metadata boundaries, and regression checks | Ready |
 | [Management Route Authentication](./management-route-auth.md) | Matched-route guards, explicit proxy trust, administrator credentials/startup, and limits | Ready |
 | [Frontend Delivery](./frontend-delivery.md) | Original UI delivery, bookmark/session migration, security-preserving rollback, and image validation | Ready |
-| [Upstream Response Safety](./upstream-response-safety.md) | Upstream bodies are data: no script execution, fail-closed parsing, known regex-cost risk | Ready |
-| [Sub2API Check-in](./sub2api-checkin.md) | Native/plugin probing order, same-origin menu discovery, short-circuit rules, JWT refresh, and shared classification | Ready |
+| [Upstream Response Safety](./upstream-response-safety.md) | Upstream bodies are data: no script execution, fail-closed linear parsing, separate bounded reads and scans | Ready |
+| [Human Verification Solver](./human-verification-solver.md) | Opt-in Yunyan solver: URL-bound tokens/HTTPS, third-party data boundary, ephemeral state isolation, proxy/cache/singleflight/breaker, replay safety, deadlines/budget, and Sub2API Turnstile contract | Ready |
+| [Sub2API Check-in](./sub2api-checkin.md) | Native/plugin probing order, same-origin menu discovery, short-circuit rules, replay opt-in, JWT refresh, and shared failure classification | Ready |
 | [Error Handling](./error-handling.md) | Error types, handling strategies | To fill |
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | To fill |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels | To fill |

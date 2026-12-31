@@ -10,7 +10,17 @@ import {
   type SiteAnnouncement,
   UserInfo,
 } from './base.js';
-import { withSiteProxyRequestInit } from '../siteProxy.js';
+import { resolveEffectiveSiteProxyUrl } from '../siteProxy.js';
+import { fetchWithControlPlaneShieldRetry } from '../controlPlaneShield.js';
+import {
+  DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+  runWithControlPlaneDeadline,
+} from '../controlPlaneDeadline.js';
+import {
+  extractTurnstileSiteKeyFromHtml,
+  isCaptchaSolverConfigured,
+  solveTurnstile,
+} from '../captchaSolverService.js';
 import { stripTrailingSlashes } from '../urlNormalization.js';
 import {
   isAlreadyCheckedInMessage,
@@ -32,6 +42,12 @@ const SUB2API_MENU_PLUGIN_CHECKIN_ENDPOINTS: Readonly<Record<string, string>> = 
 };
 
 const SUB2API_CHECKIN_TIMEOUT_MS = 15_000;
+const SUB2API_TURNSTILE_PAGE_MAX_BYTES = 256 * 1024;
+const SUB2API_PLUGIN_PAGE_PATHS: Readonly<Record<string, string>> = {
+  '/api/checkin': '/checkin/',
+  '/perks/api/checkin': '/perks/',
+  '/claim/api/daily': '/claim/',
+};
 const SUB2API_PUBLIC_SETTINGS_TIMEOUT_MS = 10_000;
 const SUB2API_CHECKIN_UNSUPPORTED_MESSAGE = 'Check-in is not supported by Sub2API';
 
@@ -830,31 +846,35 @@ export class Sub2ApiAdapter extends BasePlatformAdapter {
   private async requestCheckinEndpoint(
     url: string,
     accessToken: string,
+    extraBody?: Record<string, unknown>,
   ): Promise<{
     status: number;
     contentType: string;
     rawText: string;
     payload: Record<string, unknown> | null;
   }> {
-    const { fetch } = await import('undici');
-    const requestOptions = await withSiteProxyRequestInit(url, {
+    const bodyPayload = extraBody && Object.keys(extraBody).length > 0 ? extraBody : {};
+    const result = await fetchWithControlPlaneShieldRetry<unknown>(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
         ...this.buildAuthHeader(accessToken),
       },
-      body: '{}',
-      signal: AbortSignal.timeout(SUB2API_CHECKIN_TIMEOUT_MS),
+      body: JSON.stringify(bodyPayload),
+    }, {
+      maxAttempts: 3,
+      perAttemptTimeoutMs: SUB2API_CHECKIN_TIMEOUT_MS,
+      // Daily check-in is business-idempotent and edge challenges reject the
+      // request before reaching the origin; replay only after challenge solving.
+      allowChallengeReplay: true,
     });
-    const res = await fetch(url, requestOptions);
-    const contentType = res.headers.get('content-type') || '';
-    const rawText = await res.text().catch(() => '');
+    if (result.responseTruncated) throw new Error('Check-in response exceeded the size limit');
     return {
-      status: res.status,
-      contentType,
-      rawText,
-      payload: this.parseJsonObjectSafe(rawText),
+      status: result.status,
+      contentType: result.contentType,
+      rawText: result.rawText,
+      payload: this.parseJsonObjectSafe(result.rawText),
     };
   }
 
@@ -1048,81 +1068,227 @@ export class Sub2ApiAdapter extends BasePlatformAdapter {
     };
   }
 
-  private async discoverPluginCheckinEndpoints(baseUrl: string, baseOrigin: string): Promise<string[]> {
+  private async fetchSub2ApiPublicSettings(baseUrl: string): Promise<Record<string, unknown> | null> {
     try {
-      const { fetch } = await import('undici');
       const settingsUrl = `${baseUrl}/api/v1/settings/public`;
-      const requestOptions = await withSiteProxyRequestInit(settingsUrl, {
+      const result = await fetchWithControlPlaneShieldRetry<unknown>(settingsUrl, {
         method: 'GET',
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(SUB2API_PUBLIC_SETTINGS_TIMEOUT_MS),
+      }, {
+        maxAttempts: 3,
+        perAttemptTimeoutMs: SUB2API_PUBLIC_SETTINGS_TIMEOUT_MS,
       });
-      const res = await fetch(settingsUrl, requestOptions);
-      if (!res.ok) return [];
-      const rawText = await res.text().catch(() => '');
-      const parsed = this.parseJsonObjectSafe(rawText);
-      if (!parsed) return [];
+      if (!result.ok || !isPlainRecord(result.parsed)) return null;
+      return isPlainRecord(result.parsed.data) ? result.parsed.data : result.parsed;
+    } catch {
+      return null;
+    }
+  }
 
-      const settingsData = isPlainRecord(parsed.data) ? parsed.data : parsed;
-      const rawItems = Array.isArray(settingsData.custom_menu_items)
-        ? settingsData.custom_menu_items
-        : [];
-      if (rawItems.length === 0) return [];
+  private async discoverPluginCheckinEndpoints(baseUrl: string, baseOrigin: string): Promise<string[]> {
+    const settingsData = await this.fetchSub2ApiPublicSettings(baseUrl);
+    if (!settingsData) return [];
+    const rawItems = Array.isArray(settingsData.custom_menu_items)
+      ? settingsData.custom_menu_items
+      : [];
+    if (rawItems.length === 0) return [];
 
-      const sortedItems = rawItems
-        .filter((item): item is Record<string, unknown> => isPlainRecord(item))
-        .slice()
-        .sort((left, right) => {
-          const leftOrder = typeof left.sort_order === 'number' && Number.isFinite(left.sort_order)
-            ? left.sort_order
-            : Number.MAX_SAFE_INTEGER;
-          const rightOrder = typeof right.sort_order === 'number' && Number.isFinite(right.sort_order)
-            ? right.sort_order
-            : Number.MAX_SAFE_INTEGER;
-          return leftOrder - rightOrder;
-        });
+    const sortedItems = rawItems
+      .filter((item): item is Record<string, unknown> => isPlainRecord(item))
+      .slice()
+      .sort((left, right) => {
+        const leftOrder = typeof left.sort_order === 'number' && Number.isFinite(left.sort_order)
+          ? left.sort_order
+          : Number.MAX_SAFE_INTEGER;
+        const rightOrder = typeof right.sort_order === 'number' && Number.isFinite(right.sort_order)
+          ? right.sort_order
+          : Number.MAX_SAFE_INTEGER;
+        return leftOrder - rightOrder;
+      });
 
-      const endpoints: string[] = [];
-      const seen = new Set<string>();
-      for (const item of sortedItems) {
-        if (typeof item.visibility === 'string' && item.visibility.trim().toLowerCase() === 'admin') {
-          continue;
-        }
-        const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
-        if (!rawUrl) continue;
+    const endpoints: string[] = [];
+    const seen = new Set<string>();
+    for (const item of sortedItems) {
+      if (typeof item.visibility === 'string' && item.visibility.trim().toLowerCase() === 'admin') {
+        continue;
+      }
+      const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+      if (!rawUrl) continue;
 
-        let parsedItemUrl: URL;
-        try {
-          parsedItemUrl = new URL(rawUrl, `${baseUrl}/`);
-        } catch {
-          continue;
-        }
-
-        if (
-          (parsedItemUrl.protocol !== 'http:' && parsedItemUrl.protocol !== 'https:') ||
-          parsedItemUrl.origin !== baseOrigin
-        ) {
-          continue;
-        }
-
-        const normalizedPath = parsedItemUrl.pathname
-          .replace(/\/index\.html?$/i, '')
-          .replace(/\/+$/, '')
-          .toLowerCase() || '/';
-        const pluginEndpoint = SUB2API_MENU_PLUGIN_CHECKIN_ENDPOINTS[normalizedPath];
-        if (!pluginEndpoint || seen.has(pluginEndpoint)) continue;
-        seen.add(pluginEndpoint);
-        endpoints.push(pluginEndpoint);
+      let parsedItemUrl: URL;
+      try {
+        parsedItemUrl = new URL(rawUrl, `${baseUrl}/`);
+      } catch {
+        continue;
       }
 
-      return endpoints;
+      if (
+        (parsedItemUrl.protocol !== 'http:' && parsedItemUrl.protocol !== 'https:') ||
+        parsedItemUrl.origin !== baseOrigin
+      ) {
+        continue;
+      }
+
+      const normalizedPath = parsedItemUrl.pathname
+        .replace(/\/index\.html?$/i, '')
+        .replace(/\/+$/, '')
+        .toLowerCase() || '/';
+      const pluginEndpoint = SUB2API_MENU_PLUGIN_CHECKIN_ENDPOINTS[normalizedPath];
+      if (!pluginEndpoint || seen.has(pluginEndpoint)) continue;
+      seen.add(pluginEndpoint);
+      endpoints.push(pluginEndpoint);
+    }
+
+    return endpoints;
+  }
+
+  private normalizeTurnstileSiteKey(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length < 8 || trimmed.length > 128) return null;
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(trimmed)) return null;
+    const lowered = trimmed.toLowerCase();
+    if (lowered === 'undefined' || lowered === 'sitekey' || lowered === 'site_key') return null;
+    return trimmed;
+  }
+
+  private extractTurnstileSiteKeyFromPublicSettings(settingsData: Record<string, unknown>): string | null {
+    const nestedTurnstile = isPlainRecord(settingsData.turnstile) ? settingsData.turnstile : null;
+    const nestedSecurity = isPlainRecord(settingsData.security) ? settingsData.security : null;
+    const nestedSecurityTurnstile = nestedSecurity && isPlainRecord(nestedSecurity.turnstile)
+      ? nestedSecurity.turnstile
+      : null;
+    const candidates: unknown[] = [
+      settingsData.turnstile_site_key,
+      settingsData.turnstileSiteKey,
+      settingsData.cf_turnstile_site_key,
+      settingsData.cfTurnstileSiteKey,
+      settingsData.turnstile_sitekey,
+      settingsData.turnstileSitekey,
+      nestedTurnstile?.site_key,
+      nestedTurnstile?.siteKey,
+      nestedTurnstile?.sitekey,
+      nestedSecurity?.turnstile_site_key,
+      nestedSecurity?.turnstileSiteKey,
+      nestedSecurityTurnstile?.site_key,
+      nestedSecurityTurnstile?.siteKey,
+      nestedSecurityTurnstile?.sitekey,
+    ];
+    for (const candidate of candidates) {
+      const normalized = this.normalizeTurnstileSiteKey(candidate);
+      if (normalized) return normalized;
+    }
+    return null;
+  }
+
+  private async fetchTurnstileSiteKeyFromHtmlPage(
+    url: string,
+  ): Promise<{ sitekey: string; pageUrl: string } | null> {
+    try {
+      const result = await fetchWithControlPlaneShieldRetry<unknown>(url, {
+        method: 'GET',
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+      }, {
+        maxAttempts: 3,
+        perAttemptTimeoutMs: SUB2API_PUBLIC_SETTINGS_TIMEOUT_MS,
+        maxResponseBytes: SUB2API_TURNSTILE_PAGE_MAX_BYTES,
+      });
+      if (!result.ok) return null;
+      const sitekey = extractTurnstileSiteKeyFromHtml(result.rawText);
+      return sitekey ? { sitekey, pageUrl: url } : null;
     } catch {
-      return [];
+      return null;
+    }
+  }
+
+  private async resolveSub2ApiTurnstileSiteKey(
+    baseUrl: string,
+    pageUrl: string,
+  ): Promise<{ sitekey: string; pageUrl: string } | null> {
+    const settingsData = await this.fetchSub2ApiPublicSettings(baseUrl);
+    if (settingsData) {
+      const fromSettings = this.extractTurnstileSiteKeyFromPublicSettings(settingsData);
+      if (fromSettings) {
+        return { sitekey: fromSettings, pageUrl };
+      }
+    }
+    const fromPage = await this.fetchTurnstileSiteKeyFromHtmlPage(pageUrl);
+    if (fromPage) return fromPage;
+    const rootUrl = `${baseUrl}/`;
+    if (rootUrl !== pageUrl) {
+      const fromRoot = await this.fetchTurnstileSiteKeyFromHtmlPage(rootUrl);
+      if (fromRoot) return fromRoot;
+    }
+    return null;
+  }
+
+  private async trySolveTurnstileCheckin(input: {
+    normalizedBase: string;
+    endpoint: string;
+    pagePath: string;
+    accessToken: string;
+  }): Promise<CheckinResult | null> {
+    if (!isCaptchaSolverConfigured()) return null;
+    const endpointUrl = `${input.normalizedBase}${input.endpoint}`;
+    const baseWithSlash = input.normalizedBase.endsWith('/')
+      ? input.normalizedBase
+      : `${input.normalizedBase}/`;
+    let pageUrl: string;
+    try {
+      pageUrl = new URL(input.pagePath.replace(/^\/+/, ''), baseWithSlash).toString();
+    } catch {
+      return null;
+    }
+
+    try {
+      const sitekeyInfo = await this.resolveSub2ApiTurnstileSiteKey(input.normalizedBase, pageUrl);
+      if (!sitekeyInfo) {
+        console.warn(`[sub2api-checkin] turnstile sitekey not found for origin ${new URL(input.normalizedBase).origin}`);
+        return null;
+      }
+      const proxyUrl = await resolveEffectiveSiteProxyUrl(endpointUrl);
+      const solved = await solveTurnstile({
+        url: sitekeyInfo.pageUrl,
+        sitekey: sitekeyInfo.sitekey,
+        proxyUrl,
+      });
+      if (!solved.ok) {
+        return null;
+      }
+      const retryRes = await this.requestCheckinEndpoint(endpointUrl, input.accessToken, {
+        turnstile_token: solved.solution.token,
+      });
+      const evaluatedRetry = this.evaluateCheckinResponse(input.endpoint, retryRes);
+      if (evaluatedRetry.action === 'return') {
+        return evaluatedRetry.result;
+      }
+      return null;
+    } catch (err: any) {
+      console.warn(`[sub2api-checkin] turnstile retry failed: ${err?.message || 'unknown error'}`);
+      return null;
     }
   }
 
   // --- Check-in: Native Sub2API endpoints + menu-declared same-origin plugins ---
   async checkin(
+    baseUrl: string,
+    accessToken: string,
+  ): Promise<CheckinResult> {
+    try {
+      return await runWithControlPlaneDeadline(
+        {
+          timeoutMs: DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+          maxSolverSubmits: 1,
+          timeoutMessage: 'Check-in task timed out',
+        },
+        () => this.runCheckinWithinDeadline(baseUrl, accessToken),
+      );
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Check-in request failed' };
+    }
+  }
+
+  private async runCheckinWithinDeadline(
     baseUrl: string,
     accessToken: string,
   ): Promise<CheckinResult> {
@@ -1133,34 +1299,56 @@ export class Sub2ApiAdapter extends BasePlatformAdapter {
     }
     const normalizedBase = normalizeBaseUrl(parsedBase.toString());
 
-    for (const endpoint of SUB2API_NATIVE_CHECKIN_ENDPOINTS) {
+    let turnstileAttempted = false;
+    const probeEndpoint = async (
+      endpoint: string,
+    ): Promise<{ action: 'continue' } | { action: 'return'; result: CheckinResult }> => {
       try {
         const res = await this.requestCheckinEndpoint(`${normalizedBase}${endpoint}`, accessToken);
         const evaluated = this.evaluateCheckinResponse(endpoint, res);
-        if (evaluated.action === 'return') {
-          return evaluated.result;
+        if (
+          evaluated.action === 'return'
+          && !evaluated.result.success
+          && isManualVerificationRequiredMessage(evaluated.result.message)
+          && !turnstileAttempted
+          && isCaptchaSolverConfigured()
+        ) {
+          turnstileAttempted = true;
+          const pagePath = SUB2API_PLUGIN_PAGE_PATHS[endpoint] || '/';
+          const retryResult = await this.trySolveTurnstileCheckin({
+            normalizedBase,
+            endpoint,
+            pagePath,
+            accessToken,
+          });
+          if (retryResult) {
+            return { action: 'return', result: retryResult };
+          }
         }
+        return evaluated;
       } catch (err: any) {
         return {
-          success: false,
-          message: err?.message || 'Check-in request failed',
+          action: 'return',
+          result: {
+            success: false,
+            message: err?.message || 'Check-in request failed',
+          },
         };
+      }
+    };
+
+    for (const endpoint of SUB2API_NATIVE_CHECKIN_ENDPOINTS) {
+      const evaluated = await probeEndpoint(endpoint);
+      if (evaluated.action === 'return') {
+        return evaluated.result;
       }
     }
 
     const pluginEndpoints = await this.discoverPluginCheckinEndpoints(normalizedBase, parsedBase.origin);
     for (const endpoint of pluginEndpoints) {
-      try {
-        const res = await this.requestCheckinEndpoint(`${normalizedBase}${endpoint}`, accessToken);
-        const evaluated = this.evaluateCheckinResponse(endpoint, res);
-        if (evaluated.action === 'return') {
-          return evaluated.result;
-        }
-      } catch (err: any) {
-        return {
-          success: false,
-          message: err?.message || 'Check-in request failed',
-        };
+      const evaluated = await probeEndpoint(endpoint);
+      if (evaluated.action === 'return') {
+        return evaluated.result;
       }
     }
 

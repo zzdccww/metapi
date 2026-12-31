@@ -852,4 +852,60 @@ describe('checkinService auto relogin', () => {
     expect(reportTokenExpiredMock).not.toHaveBeenCalled();
     expect(notifyMock).not.toHaveBeenCalled();
   });
+
+  it('runs checkin and auto-relogin retry inside one deadline scope with a shared single solver submit budget', async () => {
+    selectAllMock.mockReturnValue([
+      {
+        accounts: {
+          id: 29,
+          username: 'linuxdo_7659',
+          accessToken: 'expired-token',
+          status: 'active',
+          updatedAt: '2026-08-28T00:00:00.000Z',
+          extraConfig: JSON.stringify({
+            autoRelogin: { username: 'linuxdo_7659', passwordCipher: 'cipher' },
+          }),
+        },
+        sites: {
+          id: 29,
+          name: 'deadline-site',
+          url: 'https://deadline.example.com',
+          platform: 'new-api',
+        },
+      },
+    ]);
+    selectGetMock.mockImplementation(() => selectAllMock()[0]?.accounts ?? null);
+
+    const { getControlPlaneDeadlineScope, consumeSolverSubmissionBudget } = await import('./controlPlaneDeadline.js');
+    const observedScopes: Array<ReturnType<typeof getControlPlaneDeadlineScope>> = [];
+    adapterMock.checkin
+      .mockImplementationOnce(async () => {
+        observedScopes.push(getControlPlaneDeadlineScope());
+        return { success: false, message: 'access token expired' };
+      })
+      .mockImplementationOnce(async () => {
+        observedScopes.push(getControlPlaneDeadlineScope());
+        return { success: true, message: 'checked in' };
+      });
+    decryptPasswordMock.mockReturnValue('plain-password');
+    adapterMock.login.mockResolvedValue({ success: true, accessToken: 'fresh-token' });
+
+    const before = Date.now();
+    const { checkinAccount } = await import('./checkinService.js');
+    const result = await checkinAccount(29);
+
+    expect(result.success).toBe(true);
+    expect(observedScopes).toHaveLength(2);
+    const firstScope = observedScopes[0];
+    const secondScope = observedScopes[1];
+    expect(firstScope).toBeDefined();
+    expect(secondScope).toBeDefined();
+    expect(firstScope!.solverBudget).toBe(secondScope!.solverBudget);
+    expect(firstScope!.solverBudget.maxSubmits).toBe(1);
+    expect(firstScope!.solverBudget.used).toBe(0);
+    expect(consumeSolverSubmissionBudget(firstScope)).toBe(true);
+    expect(consumeSolverSubmissionBudget(secondScope)).toBe(false);
+    expect(firstScope!.deadlineMs).toBeGreaterThanOrEqual(before + 239_000);
+    expect(firstScope!.deadlineMs).toBeLessThanOrEqual(Date.now() + 240_000);
+  });
 });

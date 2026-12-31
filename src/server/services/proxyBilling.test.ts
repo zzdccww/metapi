@@ -76,6 +76,7 @@ describe('resolveProxyLogBilling', () => {
       cacheReadTokens: 145692,
       cacheCreationTokens: 945,
       promptTokensIncludeCache: true,
+      allowCaptchaSolver: false,
       billingPricingOverride: {
         modelRatio: 2.5,
         completionRatio: 5,
@@ -83,6 +84,9 @@ describe('resolveProxyLogBilling', () => {
         cacheCreationRatio: 1.25,
         groupRatio: 1,
       },
+    }));
+    expect(buildProxyBillingDetailsMock).toHaveBeenCalledWith(expect.objectContaining({
+      allowCaptchaSolver: false,
     }));
     expect(result.estimatedCost).toBe(0.083056);
     expect(result.billingDetails).toMatchObject({

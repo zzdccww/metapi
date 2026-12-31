@@ -1,25 +1,56 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AddressInfo } from 'node:net';
+import { config } from '../../config.js';
+import { clearCaptchaSolverRuntimeState } from '../captchaSolverService.js';
+import { isManualVerificationRequiredMessage } from '../checkinMessageClassification.js';
 import { Sub2ApiAdapter } from './sub2api.js';
 
 describe('Sub2ApiAdapter', () => {
   let server: ReturnType<typeof createServer> | undefined;
+  let solverServer: ReturnType<typeof createServer> | undefined;
+  let solverBaseUrl = '';
   let baseUrl: string;
   let adapter: Sub2ApiAdapter;
+  const originalSolverConfig = {
+    enabled: config.captchaSolverEnabled,
+    baseUrl: config.captchaSolverBaseUrl,
+    apiToken: config.captchaSolverApiToken,
+    timeoutSec: config.captchaSolverTimeoutSec,
+    useSystemProxy: config.captchaSolverUseSystemProxy,
+    allowAuthenticatedProxy: config.captchaSolverAllowAuthenticatedProxy,
+    tokenBoundBaseUrl: config.captchaSolverTokenBoundBaseUrl,
+  };
 
   beforeEach(() => {
+    clearCaptchaSolverRuntimeState();
+    config.captchaSolverEnabled = false;
+    config.captchaSolverBaseUrl = 'https://cloudflare.pigeonw.com';
+    config.captchaSolverApiToken = '';
+    config.captchaSolverTimeoutSec = 60;
+    config.captchaSolverUseSystemProxy = false;
+    config.captchaSolverAllowAuthenticatedProxy = false;
+    config.captchaSolverTokenBoundBaseUrl = '';
     adapter = new Sub2ApiAdapter();
   });
 
   afterEach(async () => {
-    if (server) {
-      const s = server;
-      server = undefined;
+    clearCaptchaSolverRuntimeState();
+    config.captchaSolverEnabled = originalSolverConfig.enabled;
+    config.captchaSolverBaseUrl = originalSolverConfig.baseUrl;
+    config.captchaSolverApiToken = originalSolverConfig.apiToken;
+    config.captchaSolverTimeoutSec = originalSolverConfig.timeoutSec;
+    config.captchaSolverUseSystemProxy = originalSolverConfig.useSystemProxy;
+    config.captchaSolverAllowAuthenticatedProxy = originalSolverConfig.allowAuthenticatedProxy;
+    config.captchaSolverTokenBoundBaseUrl = originalSolverConfig.tokenBoundBaseUrl;
+    for (const current of [server, solverServer]) {
+      if (!current) continue;
       await new Promise<void>((resolve, reject) => {
-        s.close((err?: Error) => (err ? reject(err) : resolve()));
+        current.close((err?: Error) => (err ? reject(err) : resolve()));
       });
     }
+    server = undefined;
+    solverServer = undefined;
   });
 
   function startServer(handler: (req: IncomingMessage, res: ServerResponse) => void) {
@@ -33,9 +64,31 @@ describe('Sub2ApiAdapter', () => {
     });
   }
 
+  function startSolverServer(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void) {
+    return new Promise<void>((resolve) => {
+      solverServer = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        req.on('end', () => {
+          handler(req, res, Buffer.concat(chunks).toString('utf8'));
+        });
+      });
+      solverServer.listen(0, '127.0.0.1', () => {
+        const addr = solverServer!.address() as AddressInfo;
+        solverBaseUrl = `http://127.0.0.1:${addr.port}`;
+        config.captchaSolverEnabled = true;
+        config.captchaSolverBaseUrl = solverBaseUrl;
+        config.captchaSolverTokenBoundBaseUrl = solverBaseUrl;
+        config.captchaSolverApiToken = 'test-yunyan-token';
+        resolve();
+      });
+    });
+  }
+
   it('detects sub2api from URL', async () => {
+    await startServer((_req, res) => { res.writeHead(404).end(); });
     expect(await adapter.detect('https://sub2api.example.com')).toBe(true);
-    expect(await adapter.detect('https://example.com')).toBe(false);
+    expect(await adapter.detect(baseUrl)).toBe(false);
   });
 
   it('detects sub2api by auth/me unauthorized envelope even without sub2api domain', async () => {
@@ -1082,5 +1135,256 @@ describe('Sub2ApiAdapter', () => {
         },
       },
     ]);
+  });
+  it('solves Turnstile via settings/public sitekey and retries same endpoint once with turnstile_token', async () => {
+    const checkinBodies: Array<Record<string, unknown>> = [];
+    const solverSubmits: Array<Record<string, unknown>> = [];
+    await startSolverServer((req, res, body) => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.url === '/turnstile') {
+        solverSubmits.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errorId: 0, taskId: 'task-turnstile-1' }));
+        return;
+      }
+      if (req.url === '/result') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          errorId: 0,
+          status: 'ready',
+          solution: { token: 'solved-turnstile-token' },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const requestedUrls: string[] = [];
+    await startServer((req, res) => {
+      requestedUrls.push(`${req.method} ${req.url}`);
+      if (req.url === '/api/v1/settings/public' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          data: { turnstile_site_key: '0x4AAAAAAASiteKey1', custom_menu_items: [] },
+        }));
+        return;
+      }
+      if (req.url === '/api/v1/checkin' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          checkinBodies.push(body);
+          if (body.turnstile_token === 'solved-turnstile-token') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 0, data: { amount: 2.5 } }));
+            return;
+          }
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            code: 400,
+            reason: 'TURNSTILE_REQUIRED',
+            message: '请完成人机验证',
+          }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result).toEqual({
+      success: true,
+      message: '签到成功',
+      reward: '2.5',
+    });
+    expect(checkinBodies).toEqual([
+      {},
+      { turnstile_token: 'solved-turnstile-token' },
+    ]);
+    expect(solverSubmits).toHaveLength(1);
+    expect(solverSubmits[0]).toMatchObject({
+      url: `${baseUrl}/`,
+      sitekey: '0x4AAAAAAASiteKey1',
+      timeout: 60,
+    });
+    expect(requestedUrls).toEqual([
+      'POST /api/v1/user/checkin',
+      'POST /api/v1/check-in',
+      'POST /api/v1/user/daily-checkin/claim',
+      'POST /api/v1/checkin',
+      'GET /api/v1/settings/public',
+      'POST /api/v1/checkin',
+    ]);
+  });
+
+  it('extracts Turnstile sitekey from bounded static HTML when settings/public omits it', async () => {
+    const solverSubmits: Array<Record<string, unknown>> = [];
+    await startSolverServer((req, res, body) => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.url === '/turnstile') {
+        solverSubmits.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errorId: 0, taskId: 'task-html-key' }));
+        return;
+      }
+      if (req.url === '/result') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          errorId: 0,
+          status: 'ready',
+          solution: { token: 'html-sitekey-token' },
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/settings/public' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { custom_menu_items: [] } }));
+        return;
+      }
+      if (req.url === '/' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><div class="cf-turnstile" data-sitekey="0x4AAAAAAAHtmlKey123"></div></body></html>');
+        return;
+      }
+      if (req.url === '/api/v1/checkin' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          if (body.turnstile_token === 'html-sitekey-token') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 0, data: { amount: 1 } }));
+            return;
+          }
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 400, reason: 'TURNSTILE_REQUIRED', message: '请完成人机验证' }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result).toEqual({ success: true, message: '签到成功', reward: '1' });
+    expect(solverSubmits).toHaveLength(1);
+    expect(solverSubmits[0]).toMatchObject({
+      sitekey: '0x4AAAAAAAHtmlKey123',
+      url: `${baseUrl}/`,
+    });
+  });
+
+  it('degrades without calling solver when Turnstile sitekey cannot be found', async () => {
+    let solverSubmitCount = 0;
+    await startSolverServer((req, res) => {
+      if (req.url === '/turnstile') solverSubmitCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ errorId: 0, taskId: 'should-not-happen' }));
+    });
+
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/settings/public' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { custom_menu_items: [] } }));
+        return;
+      }
+      if (req.url === '/' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body><p>no turnstile widget here</p></body></html>');
+        return;
+      }
+      if (req.url === '/api/v1/checkin' && req.method === 'POST') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 400, reason: 'TURNSTILE_REQUIRED', message: '请完成人机验证' }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result.success).toBe(false);
+    expect(isManualVerificationRequiredMessage(result.message)).toBe(true);
+    expect(solverSubmitCount).toBe(0);
+  });
+
+  it('solves Turnstile at most once when retry still requires Turnstile', async () => {
+    let solverSubmitCount = 0;
+    let checkinCalls = 0;
+    await startSolverServer((req, res) => {
+      if (req.url === '/turnstile') {
+        solverSubmitCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errorId: 0, taskId: 'task-still-required' }));
+        return;
+      }
+      if (req.url === '/result') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errorId: 0, status: 'ready', solution: { token: 'token-once' } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/settings/public' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { turnstile_site_key: '0x4AAAAAAASiteKey2' } }));
+        return;
+      }
+      if (req.url === '/api/v1/checkin' && req.method === 'POST') {
+        checkinCalls += 1;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 400, reason: 'TURNSTILE_REQUIRED', message: '请完成人机验证' }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result.success).toBe(false);
+    expect(isManualVerificationRequiredMessage(result.message)).toBe(true);
+    expect(solverSubmitCount).toBe(1);
+    expect(checkinCalls).toBe(2);
+  });
+
+  it('degrades cleanly when Turnstile solver returns an error', async () => {
+    let checkinCalls = 0;
+    await startSolverServer((req, res) => {
+      if (req.url === '/turnstile') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          errorId: 1,
+          errorCode: 'ERROR_CAPTCHA_UNSOLVABLE',
+          errorDescription: 'captcha failed',
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await startServer((req, res) => {
+      if (req.url === '/api/v1/settings/public' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { turnstile_site_key: '0x4AAAAAAASiteKey3' } }));
+        return;
+      }
+      if (req.url === '/api/v1/checkin' && req.method === 'POST') {
+        checkinCalls += 1;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 400, reason: 'TURNSTILE_REQUIRED', message: '请完成人机验证' }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const result = await adapter.checkin(baseUrl, 'jwt-token');
+    expect(result.success).toBe(false);
+    expect(isManualVerificationRequiredMessage(result.message)).toBe(true);
+    expect(checkinCalls).toBe(1);
   });
 });

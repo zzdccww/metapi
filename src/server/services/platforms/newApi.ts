@@ -1,7 +1,14 @@
 import { ApiTokenInfo, BasePlatformAdapter, CheckinResult, BalanceInfo, UserInfo, TokenVerifyResult, CreateApiTokenOptions, extractPlatformUserIdFromLoginPayload, type LoginResult, type SiteAnnouncement } from './base.js';
 import type { RequestInit as UndiciRequestInit } from 'undici';
-import { withSiteProxyRequestInit } from '../siteProxy.js';
-import { fetchJsonWithShieldCookieRetry, solveNewApiAcwScV2 } from './newApiShield.js';
+import {
+  fetchJsonWithShieldCookieRetry,
+  solveNewApiAcwScV2,
+  type NewApiShieldRetryOptions,
+} from './newApiShield.js';
+import {
+  DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+  runWithControlPlaneDeadline,
+} from '../controlPlaneDeadline.js';
 
 export class NewApiAdapter extends BasePlatformAdapter {
   readonly platformName: string = 'new-api';
@@ -393,36 +400,6 @@ export class NewApiAdapter extends BasePlatformAdapter {
     return solveNewApiAcwScV2(html);
   }
 
-  private upsertCookie(cookieHeader: string, name: string, value: string): string {
-    const parts = cookieHeader.split(';').map((part) => part.trim()).filter(Boolean);
-    let replaced = false;
-    const next = parts.map((part) => {
-      const eq = part.indexOf('=');
-      if (eq < 0) return part;
-      const key = part.slice(0, eq).trim();
-      if (key !== name) return part;
-      replaced = true;
-      return `${name}=${value}`;
-    });
-    if (!replaced) next.push(`${name}=${value}`);
-    return next.join('; ');
-  }
-
-  private mergeSetCookiePairs(cookieHeader: string, setCookieHeaders: string[]): string {
-    let merged = cookieHeader;
-    for (const raw of setCookieHeaders) {
-      if (!raw) continue;
-      const firstPair = raw.split(';')[0]?.trim();
-      if (!firstPair) continue;
-      const eq = firstPair.indexOf('=');
-      if (eq <= 0) continue;
-      const name = firstPair.slice(0, eq).trim();
-      const value = firstPair.slice(eq + 1);
-      merged = this.upsertCookie(merged, name, value);
-    }
-    return merged;
-  }
-
   private parseJsonSafe<T>(text: string): T | null {
     try {
       return JSON.parse(text) as T;
@@ -491,43 +468,9 @@ export class NewApiAdapter extends BasePlatformAdapter {
     );
   }
 
-  private isShieldChallenge(contentType: string, text: string): boolean {
-    const ct = (contentType || '').toLowerCase();
-    if (ct.includes('text/html') && /var\s+arg1\s*=|acw_sc__v2|cdn_sec_tc|<script/i.test(text)) {
-      return true;
-    }
-    return /var\s+arg1\s*=/.test(text);
-  }
-
-  private normalizeHeaders(headers?: UndiciRequestInit['headers']): Record<string, string> {
-    const output: Record<string, string> = {};
-    if (!headers) return output;
-
-    if (Array.isArray(headers)) {
-      for (const [k, v] of headers) {
-        output[String(k)] = String(v);
-      }
-      return output;
-    }
-
-    const maybeIterable = headers as { forEach?: (fn: (v: string, k: string) => void) => void };
-    if (typeof maybeIterable.forEach === 'function') {
-      maybeIterable.forEach((v, k) => {
-        output[String(k)] = String(v);
-      });
-      return output;
-    }
-
-    for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
-      if (v === undefined || v === null) continue;
-      output[k] = String(v);
-    }
-    return output;
-  }
-
   private hasUsableSessionCookie(cookieHeader: string): boolean {
     if (!cookieHeader) return false;
-    const ignored = new Set(['acw_tc', 'acw_sc__v2', 'cdn_sec_tc']);
+    const ignored = new Set(['acw_tc', 'acw_sc__v2', 'cdn_sec_tc', 'cf_clearance']);
     const pairs = cookieHeader.split(';').map((part) => part.trim()).filter(Boolean);
     for (const pair of pairs) {
       const eq = pair.indexOf('=');
@@ -640,56 +583,17 @@ export class NewApiAdapter extends BasePlatformAdapter {
   private async fetchJsonRawWithCookie<T>(
     url: string,
     options?: UndiciRequestInit,
+    shieldOptions?: NewApiShieldRetryOptions,
   ): Promise<{ data: T | null; cookieHeader: string }> {
-    const { fetch } = await import('undici');
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
-      ...this.normalizeHeaders(options?.headers),
-    };
-
-    let cookieHeader = headers['Cookie'] || headers['cookie'] || '';
-    if (cookieHeader) {
-      headers['Cookie'] = cookieHeader;
-      delete headers['cookie'];
-    }
-
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const requestOptions: UndiciRequestInit = {
-        ...options,
-        body: options?.body ?? undefined,
-        headers,
-      };
-      const proxiedRequestOptions = await withSiteProxyRequestInit(url, requestOptions);
-      const res = await fetch(url, proxiedRequestOptions);
-      const text = await res.text();
-      const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
-      if (typeof getSetCookie === 'function') {
-        cookieHeader = this.mergeSetCookiePairs(cookieHeader, getSetCookie.call(res.headers) || []);
-      }
-      const parsed = this.parseJsonSafe<T>(text);
-      if (parsed) return { data: parsed, cookieHeader };
-
-      if (!this.isShieldChallenge(res.headers.get('content-type') || '', text)) {
-        return { data: null, cookieHeader };
-      }
-      if (!cookieHeader) {
-        return { data: null, cookieHeader };
-      }
-
-      const acwScV2 = this.solveAcwScV2(text);
-      if (!acwScV2) {
-        return { data: null, cookieHeader };
-      }
-      cookieHeader = this.upsertCookie(cookieHeader, 'acw_sc__v2', acwScV2);
-      headers['Cookie'] = cookieHeader;
-    }
-
-    return { data: null, cookieHeader };
+    return fetchJsonWithShieldCookieRetry<T>(url, options, shieldOptions);
   }
 
-  private async fetchJsonRaw<T>(url: string, options?: UndiciRequestInit): Promise<T | null> {
-    const result = await this.fetchJsonRawWithCookie<T>(url, options);
+  private async fetchJsonRaw<T>(
+    url: string,
+    options?: UndiciRequestInit,
+    shieldOptions?: NewApiShieldRetryOptions,
+  ): Promise<T | null> {
+    const result = await this.fetchJsonRawWithCookie<T>(url, options, shieldOptions);
     return result.data;
   }
 
@@ -879,6 +783,10 @@ export class NewApiAdapter extends BasePlatformAdapter {
         headers: {
           'X-Requested-With': 'XMLHttpRequest',
         },
+      }, {
+        // Login is challenged before account/session issuance; retrying once
+        // after solving the edge challenge does not duplicate durable mutations.
+        allowChallengeReplay: true,
       });
       if (!res) {
         return { success: false, message: 'shield challenge blocked login' };
@@ -1010,6 +918,21 @@ export class NewApiAdapter extends BasePlatformAdapter {
   }
 
   async checkin(baseUrl: string, accessToken: string, platformUserId?: number): Promise<CheckinResult> {
+    try {
+      return await runWithControlPlaneDeadline(
+        {
+          timeoutMs: DEFAULT_CHECKIN_TASK_TIMEOUT_MS,
+          maxSolverSubmits: 1,
+          timeoutMessage: 'Check-in task timed out',
+        },
+        () => this.runCheckinWithinDeadline(baseUrl, accessToken, platformUserId),
+      );
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Check-in task timed out' };
+    }
+  }
+
+  private async runCheckinWithinDeadline(baseUrl: string, accessToken: string, platformUserId?: number): Promise<CheckinResult> {
     const resolvedUserId = platformUserId || await this.discoverUserId(baseUrl, accessToken);
     let firstFailureMessage: string | undefined;
 
@@ -1019,6 +942,8 @@ export class NewApiAdapter extends BasePlatformAdapter {
       const res = await this.fetchJson<any>(`${baseUrl}/api/user/checkin`, {
         method: 'POST',
         headers,
+      }, {
+        allowChallengeReplay: true,
       });
       if (res?.success) {
         return { success: true, message: res.message || 'checkin success', reward: res.data?.reward?.toString() };
@@ -1045,6 +970,8 @@ export class NewApiAdapter extends BasePlatformAdapter {
             method: 'POST',
             body: '{}',
             headers: signInHeaders,
+          }, {
+            allowChallengeReplay: true,
           });
           if (signInRes?.success) {
             return {
@@ -1065,6 +992,8 @@ export class NewApiAdapter extends BasePlatformAdapter {
           const res = await this.fetchJsonRaw<any>(`${baseUrl}/api/user/checkin`, {
             method: 'POST',
             headers,
+          }, {
+            allowChallengeReplay: true,
           });
           if (res?.success) {
             return { success: true, message: res.message || 'checkin success', reward: res.data?.reward?.toString() };

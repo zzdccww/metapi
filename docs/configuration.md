@@ -43,6 +43,7 @@ Metapi 当前有三类主要配置入口：
 | 管理员登录令牌 | `AUTH_TOKEN` 的后续修改 | 保存后即时生效 |
 | 定时任务 | `CHECKIN_CRON`、`BALANCE_REFRESH_CRON`、日志清理计划 | 保存后即时生效 |
 | 系统代理 | `SYSTEM_PROXY_URL` | 保存后即时生效 |
+| 人机验证求解器（云验） | `CAPTCHA_SOLVER_ENABLED`、`CAPTCHA_SOLVER_BASE_URL`、`CAPTCHA_SOLVER_API_TOKEN`、`CAPTCHA_SOLVER_TIMEOUT_SEC`、`CAPTCHA_SOLVER_USE_SYSTEM_PROXY`、`CAPTCHA_SOLVER_ALLOW_AUTHENTICATED_PROXY`（`CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP` 仅环境变量） | 保存后即时生效（默认关闭） |
 | 代理失败判定 | 失败关键词、空内容失败判定 | 保存后即时生效 |
 | Codex 上游传输与会话并发 | WebSocket 开关、并发与队列参数 | 保存后即时生效 |
 | 批量测活 | 后台模型可用性探测开关 | 保存后即时生效 |
@@ -256,6 +257,40 @@ Metapi 当前有三类主要配置入口：
 - **批量测活开关本身**已经在 UI 里有了
 - 这里只剩下间隔、超时、并发这些更高级的细项还没有 UI
 
+#### 人机验证求解器（云验，可选）
+
+Metapi 提供默认关闭的显式人机验证求解能力，当前实现直接对接云验（`https://cloudflare.pigeonw.com/docs`）HTTP 协议（不是多供应商通用实现；多供应商抽象属于后续扩展）。管理员可在 **设置 → 系统代理** 下方的「人机验证求解器（云验）」区块直接配置与测试连通性，也可通过环境变量提供初始默认值：
+
+| 变量名 | 说明 | 默认值 |
+|--------|------|--------|
+| `CAPTCHA_SOLVER_ENABLED` | 是否启用自动人机验证求解 | `false` |
+| `CAPTCHA_SOLVER_BASE_URL` | 求解器 API 基地址（http/https；生产环境要求 HTTPS） | `https://cloudflare.pigeonw.com` |
+| `CAPTCHA_SOLVER_API_TOKEN` | 求解器 API Token（页面仅回显掩码；与已保存 Base URL 绑定；不随偏好备份导出） | 空 |
+| `CAPTCHA_SOLVER_TIMEOUT_SEC` | 单次求解超时时间（秒），有效范围 `10–180`（环境变量越界会被截断到范围或默认 60） | `60` |
+| `CAPTCHA_SOLVER_USE_SYSTEM_PROXY` | 仅控制 Metapi 访问求解器 API 本身是否走系统代理 | `false` |
+| `CAPTCHA_SOLVER_ALLOW_AUTHENTICATED_PROXY` | 是否允许将含用户名/密码的目标站点 HTTP(S) 代理 URL 共享给求解器 | `false` |
+| `CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP` | 仅本地测试例外：生产环境允许 `http://` 求解器地址，且只对回环主机（`localhost`、`127.0.0.0/8`、`::1`）生效；非 KV 设置、不可在 UI/API 修改 | `false` |
+
+凭据生命周期与校验语义：
+
+- **Base URL 绑定**：保存的 Token 只授权给保存时的规范化 Base URL。通过管理 API 修改 Base URL 时必须重新填写 Token 或显式清空（传空字符串），否则返回 `400 TOKEN_BASE_URL_MISMATCH`；连通性测试也只会对绑定匹配的地址复用已保存 Token，不会把旧 Token 发送到新地址。
+- **生产 HTTPS**：`NODE_ENV=production` 时默认拒绝 `http://` 求解器地址（`INSECURE_BASE_URL`）；本地回环测试必须显式设置 `CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP=true`，且远程 HTTP 地址仍会被拒绝。
+- **地址校验**。求解器地址可以带路径，不能带用户名、密码、查询参数或片段。客户端拒绝跟随重定向。环境变量中明确填写的地址无效时，页面显示默认地址，服务停用，原 Token 和认证代理授权不会转给默认地址。启动时发现无效的已保存地址也会停用并清除运行时授权。
+- **超时校验**：环境变量超时按整数截断并夹紧到 `10–180`（默认 `60`）；管理 API 对非整数或越界值直接返回 `400`；启动水合（hydration）与备份导入运行时应用会忽略非法超时值并保留基线/原值。
+- **备份与恢复**。偏好备份不包含 Token、绑定地址和认证代理共享授权。导入时忽略备份中的启用开关和共享授权。地址相同时保留本机凭据及开关。地址变化时，在同一事务中清空 Token 和绑定、关闭求解器并撤销认证代理共享授权。无效的地址和超时值不会覆盖现有设置。
+- **恢复出厂设置**：会清空业务/设置数据库行、清理求解器运行时缓存并把运行时配置恢复为环境变量基线（`buildConfig(process.env)`）。若未配置 `CAPTCHA_SOLVER_*` 环境变量，重置后求解器关闭且 Token 为空；若环境变量中配置了启用/Token/Base URL，重置后这些环境变量基线会重新生效（不是强制清空环境变量配置）。
+
+行为说明：
+
+- **覆盖范围（控制面）**：仅作用于控制面请求——账号登录、凭证/健康验证、模型发现、余额、自动签到、控制面定价元数据查询，以及 Sub2API 签到 Turnstile。
+- **数据面隔离**：不介入 `proxy-core` 的流式与非流式模型转发，也不介入下游完成流程中的内联计费（`proxyBilling` → `modelPricingService`）与响应后用量补查（`proxyUsageFallbackService`）；这些路径显式禁用第三方求解器（`allowCaptchaSolver: false` / `allowCloudflareSolver: false`）。流式/非流式转发不会增加求解延迟，但完成路径上的定价查询与用量补查各自有 8 秒共享截止时间，最坏情况下仍可能带来约 16 秒的有界网络等待（不触发求解器、不代表完全零延迟隔离）。
+- **第三方数据共享边界**：启用后 Metapi 仅向配置的求解器发送：去除了 userinfo、查询参数与片段的 URL（协议+主机+路径）、Turnstile sitekey（及调用方显式提供的 action/cdata）、超时时间、任务 ID，以及目标站点生效的 HTTP(S) 代理地址。绝不会发送账号会话 Token/Cookie、目标站点 Authorization 请求头、密码、请求/响应正文、敏感查询参数或无关业务数据；错误信息中的 API Token 与 URL 凭据会被脱敏。设置页面会明确提示上述共享范围。
+- **认证代理限制**：若目标站点生效的 HTTP(S) 代理地址包含用户名/密码，默认跳过求解（`proxy_auth_not_authorized`，不向求解器发请求）；只有管理员显式开启「允许共享认证代理」/`CAPTCHA_SOLVER_ALLOW_AUTHENTICATED_PROXY=true` 后才会共享。
+- **代理要求**：`cf_clearance` 与求解出口 IP 及 `User-Agent` 强绑定，且云验不支持 SOCKS5 代理。目标站点需配置 HTTP/HTTPS 代理（站点专用代理或开启系统代理）才会触发整页 Cloudflare 验证求解；直连或 SOCKS 代理会直接跳过，避免无效扣费。`CAPTCHA_SOLVER_USE_SYSTEM_PROXY` 仅用于 Metapi 访问求解器自身的传输连接，该传输代理凭据不会写入求解请求体。
+- **缓存与熔断**：按 `(origin, HTTP(S) 代理)` 做进程内 20 分钟缓存（提前 30 秒过期）并合并并发求解；仅在 `402 ERROR_ZERO_BALANCE` 或因每日额度触发的 `429 ERROR_DAILY_LIMIT` 时打开 10 分钟熔断。普通 `429 ERROR_RATE_LIMIT`、`ERROR_CONCURRENCY_LIMIT`、`ERROR_NO_SLOT_AVAILABLE` 与 `503` 不会触发 10 分钟熔断。保存求解器设置或使用当前已绑定的地址与 Token 成功查询余额后重置熔断。测试其他凭据不影响当前熔断状态。
+- **端到端超时与费用边界**：按业务任务统计求解提交预算（单次业务任务最多 1 次求解提交；签到/登录任务 240 秒，验证/健康/模型发现 10 秒，定价与用量补查 8 秒）。若调用方剩余截止时间小于配置的求解超时时间、任务已取消或预算已用尽，会在提交前直接跳过（不调用求解器）。注意：本地取消/超时只能停止轮询与缓存，已提交并被云验受理的任务仍可能被上游处理或计费，因此不做绝对的“零费用”承诺；`/balance` 连通性测试按云验文档说明不计费（未由自动化测试独立验证）。
+- **失败降级**：未启用、未配置、Token 未绑定当前地址或求解失败时保持 Fail-closed。真正的 Turnstile/人工验证与“站点不支持签到”等场景会降级为 `skipped`（`manual_turnstile_required` / `checkin_not_supported`，健康状态 `degraded`，不发失败告警）；普通 HTTP 403、上游 5xx、网络超时、令牌失效以及 Cloudflare Tunnel / Error 1033 属于 `failed`（正常失败告警），其中隧道故障归为独立网络故障分类，不会被当作可求解 Cloudflare 挑战或 `shieldBlocked` 登录挑战。
+
 ### 5. 请求速率限制
 
 请求限流分为两层：全局粗粒度保护，以及认证成功后的身份级保护。三个限流环境变量如下：
@@ -293,6 +328,7 @@ Metapi 当前有三类主要配置入口：
 - 管理员令牌
 - 下游访问令牌
 - 系统代理
+- 人机验证求解器（云验，可选）
 - 定时任务
 - 路由策略
 - 批量测活开关

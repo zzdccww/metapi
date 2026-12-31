@@ -103,7 +103,7 @@ New API 支持三种凭证类型：
 
 如果以上方法都不能获取到 ID，则需要用户手动获取。
 
-**防护盾穿透：** 自动处理阿里云盾 / Cloudflare 等 JS 挑战（`acw_sc__v2` / `cdn_sec_tc`），无需手动配置。
+**防护盾穿透：** 阿里云 `acw_sc_v2` 挑战仍由本地纯数据解析自动处理，无需配置。若站点叠加全页 Cloudflare `cf_clearance` 盾，可在「设置 → 人机验证求解器（云验）」显式启用求解器（Token 需与当前 Base URL 绑定，生产环境要求 HTTPS）并为该站点配置 HTTP/HTTPS 代理（含认证的代理默认不允许共享，需显式授权）；未启用、未授权或失败时保持原有 `shieldBlocked` / `challengeBlocked` Fail-closed 降级行为。
 
 ---
 
@@ -209,7 +209,7 @@ Sub2API 常见 JWT 短期会话机制，和传统 NewAPI 站点差异较大。�
 
 1. 在「凭证模式」里选择 Session 模式，分别粘贴 F12 界面中的 `auth_token`、`refresh_token`、`token_expires_at` 字段进行验证，无需配置用户 ID。
 2. 不要使用账号密码登录，Metapi 不支持代替 Sub2API 做登录
-3. **自动签到支持**：Metapi 支持常见 Sub2API 社区原生签到端点（`/api/v1/user/checkin`、`/api/v1/check-in`、`/api/v1/user/daily-checkin/claim`、`/api/v1/checkin`）及同域自定义菜单签到插件（`/checkin/`、`/perks/`、`/claim/`），并在配置了 `refresh_token` 时支持到期前预刷新与 401 自动续期重试；对于未提供签到接口或开启了 Turnstile 校验的站点，会自动标记为 `skipped` 而不误报故障。如果你只关心代理调用，也可以直接改用 API Key 模式
+3. **自动签到支持**：Metapi 支持常见 Sub2API 社区原生签到端点（`/api/v1/user/checkin`、`/api/v1/check-in`、`/api/v1/user/daily-checkin/claim`、`/api/v1/checkin`）及同域自定义菜单签到插件（`/checkin/`、`/perks/`、`/claim/`），并在配置了 `refresh_token` 时支持到期前预刷新与 401 自动续期重试；签到整条业务任务受 240 秒截止时间与最多 1 次求解提交预算约束。对于未提供签到接口或开启了 Turnstile 校验的站点，会降级标记为 `skipped`（`degraded`，不发失败告警）而不误报故障；普通 403、上游 5xx、网络超时与 Cloudflare Tunnel 故障仍为 `failed`。若管理员显式启用了「人机验证求解器（云验）」，遇到 Turnstile 校验时会从 `/api/v1/settings/public`（或限长静态页面）获取 `sitekey`，在同一任务预算内单次求解并携带 `{ turnstile_token }` 仅重试触发端点一次；失败、缺少 `sitekey`、认证代理未授权或预算/截止时间不足仍降级为 `skipped`。如果你只关心代理调用，也可以直接改用 API Key 模式
 4. 若 `GET /v1/models` 为空，先确认该账号下已有可用用户 API Key，Metapi 会再尝试用它发现模型
 
 ---
@@ -468,6 +468,27 @@ CPA 这类站点推荐直接使用 **API Key**：
 1. 在站点编辑页面填写「代理 URL」字段
 2. 格式：`http://proxy-host:port` 或 `socks5://proxy-host:port`
 3. 支持 HTTP / HTTPS / SOCKS5 代理
+
+### 人机验证求解器（云验，可选）
+
+当上游控制面（账号登录、凭证/健康验证、模型发现、余额、自动签到、控制面定价元数据查询等）遇到 Cloudflare 整页验证或 Sub2API Turnstile 时，可在 **设置 → 人机验证求解器（云验）** 中显式开启。当前实现直接对接云验（`https://cloudflare.pigeonw.com/docs`）HTTP 协议，不声称多供应商通用；多供应商抽象属于后续扩展。
+
+| 配置项 | 说明 |
+|-------|------|
+| `API Base URL` | 默认 `https://cloudflare.pigeonw.com`。生产环境（`NODE_ENV=production`）要求 HTTPS；本地回环 HTTP 测试必须显式设置环境变量 `CAPTCHA_SOLVER_ALLOW_INSECURE_HTTP=true`（远程 HTTP 仍拒绝） |
+| `API Token` | 保存后仅回显掩码；与保存时的 Base URL 绑定，修改 Base URL 时必须重新填写 Token 或显式清空；不随偏好备份导出 |
+| `求解超时时间` | 10–180 秒（默认 60 秒）；环境变量越界会截断，管理 API 越界/非整数返回 400，启动水合与导入忽略非法值 |
+| `访问云验 API 时使用系统代理` | 仅控制 Metapi 调用云验 API 本身的传输连接；与目标站点代理无关，该传输代理凭据不会写入求解请求体 |
+| `允许共享认证代理`（`CAPTCHA_SOLVER_ALLOW_AUTHENTICATED_PROXY`） | 默认关闭。目标站点生效的 HTTP(S) 代理含用户名/密码时，默认跳过且不向求解器发送代理地址；仅在确认信任求解器后显式开启 |
+
+- **控制面与数据面边界**：仅作用于控制面；不介入 `proxy-core` 的流式与非流式模型转发，也不介入完成流程的内联计费（`proxyBilling`/`modelPricingService`）和响应后用量补查（`proxyUsageFallbackService`）。完成路径上的定价查询与用量补查各自有 8 秒共享截止时间，最坏可能带来约 16 秒的有界网络等待（不触发求解器，不代表完全零延迟隔离）。
+- **第三方数据共享范围**：启用后仅发送去除 userinfo、查询参数与片段的 URL（协议+主机+路径）、Turnstile sitekey（及调用方显式提供的 action/cdata）、超时时间、任务 ID，以及目标站点生效的 HTTP(S) 代理地址。绝不会发送账号会话 Cookie/Token、Authorization 头、密码、请求/响应正文、敏感查询参数或无关业务数据；错误返回中的 Token 与 URL 凭据会被脱敏。设置页面会明确展示共享范围与认证代理风险。
+- **目标代理要求**：目标站点应配置 **HTTP/HTTPS 代理**（站点代理或系统代理）；SOCKS5 代理不支持 `cf_clearance` 求解，直连或 SOCKS 会自动跳过以避免无效扣费。若 HTTP(S) 代理含认证信息，默认跳过（`proxy_auth_not_authorized`），需显式开启允许共享认证代理。
+- **缓存与熔断**：`cf_clearance` 按 `(origin, HTTP(S) 代理)` 缓存 20 分钟（提前 30 秒过期）并合并并发求解；仅 `402 ERROR_ZERO_BALANCE` 与每日额度触发的 `429 ERROR_DAILY_LIMIT` 触发 10 分钟进程内熔断，普通 `429 ERROR_RATE_LIMIT`、并发上限和 `503` 不触发熔断；保存设置或 `/balance` 测试成功后重置。
+- **重放安全**：对可能产生副作用的 `POST`/`PUT`/`PATCH`/`DELETE` 请求，盾处理默认禁止自动重放并 Fail-closed（不调用求解器）；只有 New API 登录与每日签到等显式声明幂等/边缘拦截语义的接口允许挑战后重放一次。
+- **超时与费用边界**：按业务任务计（单任务最多提交求解器 1 次），签到/登录任务 240 秒，验证/健康/模型发现 10 秒，定价与用量补查 8 秒。剩余截止时间不足配置的求解超时、任务取消或预算耗尽时会在提交前跳过。已提交给云验并被受理的任务在本地超时/取消后仍可能由上游继续处理或计费，因此不做绝对零费用承诺（`/balance` 测试按云验文档说明不计费，未由自动化测试独立验证）。
+- **失败降级**：未启用、未配置、Token 未绑定当前地址、代理未授权或求解失败时保持 Fail-closed。真正的 Turnstile/人工验证与站点不支持签到降级为 `skipped`（`degraded`，不发失败告警）；普通 403、上游 5xx、网络超时、令牌失效以及 Cloudflare Tunnel / Error 1033 仍为 `failed`，其中隧道故障归为独立网络分类，不会被当作可求解挑战或 `shieldBlocked`。
+- **备份与恢复出厂**。偏好备份排除 Token、绑定地址及认证代理共享授权，导入时忽略启用开关。地址相同则保留本机凭据和授权。地址变化则清空凭据、停用服务并撤销共享授权。恢复出厂设置会重新读取环境变量，未配置 `CAPTCHA_SOLVER_*` 时服务关闭且 Token 为空。
 
 ### 站点权重
 

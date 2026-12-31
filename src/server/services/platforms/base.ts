@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { RequestInit as UndiciRequestInit } from 'undici';
-import { withSiteProxyRequestInit } from '../siteProxy.js';
+import {
+  fetchWithControlPlaneShieldRetry,
+  type ControlPlaneShieldOptions,
+} from '../controlPlaneShield.js';
 import { normalizePlatformUserId } from '../platformUserId.js';
 
 export interface CheckinResult {
@@ -243,22 +246,26 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     return false;
   }
 
-  protected async fetchJson<T>(url: string, options?: UndiciRequestInit): Promise<T> {
-    const { fetch } = await import('undici');
-    const requestOptions: UndiciRequestInit = {
-      ...options,
-      body: options?.body ?? undefined,
-      headers: {
-        'Content-Type': 'application/json',
-        ...options?.headers,
-      },
-    };
-    const proxiedRequestOptions = await withSiteProxyRequestInit(url, requestOptions);
-    const res = await fetch(url, proxiedRequestOptions);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  protected async fetchJson<T>(
+    url: string,
+    options?: UndiciRequestInit,
+    shieldOptions?: Pick<
+      ControlPlaneShieldOptions,
+      'allowChallengeReplay' | 'allowCloudflareSolver' | 'deadlineMs' | 'signal' | 'maxResponseBytes'
+    >,
+  ): Promise<T> {
+    const result = await fetchWithControlPlaneShieldRetry<T>(url, options, {
+      maxAttempts: 3,
+      ...shieldOptions,
+    });
+    if (result.responseTruncated) throw new Error('Upstream response exceeded the size limit');
+    if (!result.ok) {
+      throw new Error(`HTTP ${result.status}: ${result.rawText}`);
     }
-    return res.json() as Promise<T>;
+    if (!result.jsonParsed) {
+      return JSON.parse(result.rawText) as T;
+    }
+    return result.parsed as T;
   }
 
   protected buildNoticeSourceKey(content: string): string {
